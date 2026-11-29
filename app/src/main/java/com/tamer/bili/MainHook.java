@@ -133,6 +133,9 @@ public class MainHook extends XposedModule implements HookApi {
                     + " feed_only_ugc=" + isFeedOnlyUgcEnabled()
                     + " feed_clean_card=" + isFeedCleanCardEnabled()
                     + " feed_no_portrait=" + isFeedNoPortraitEnabled()
+                    + " feed_force_portrait=" + isFeedForcePortraitEnabled()
+                    + " feed_portrait_badge=" + isFeedPortraitBadgeEnabled()
+                    + " avatar_portrait_entry=" + isHomeAvatarPortraitEntry()
                     + " feed_no_large_card=" + isFeedNoLargeCardEnabled()
                     + " player_no_activity_meta=" + isPlayerNoActivityMetaEnabled()
                     + " player_no_under_ad=" + isPlayerNoUnderAdEnabled());
@@ -807,6 +810,27 @@ public class MainHook extends XposedModule implements HookApi {
         BiliConfig c = config;
         return c != null && c.get(BiliConfig.KEY_FEED_NO_PORTRAIT,
                 BiliConfig.defaultValueOf(BiliConfig.KEY_FEED_NO_PORTRAIT));
+    }
+
+    @Override
+    public boolean isFeedForcePortraitEnabled() {
+        BiliConfig c = config;
+        return c != null && c.get(BiliConfig.KEY_FEED_FORCE_PORTRAIT,
+                BiliConfig.defaultValueOf(BiliConfig.KEY_FEED_FORCE_PORTRAIT));
+    }
+
+    @Override
+    public boolean isFeedPortraitBadgeEnabled() {
+        BiliConfig c = config;
+        return c != null && c.get(BiliConfig.KEY_FEED_PORTRAIT_BADGE,
+                BiliConfig.defaultValueOf(BiliConfig.KEY_FEED_PORTRAIT_BADGE));
+    }
+
+    @Override
+    public boolean isHomeAvatarPortraitEntry() {
+        BiliConfig c = config;
+        return c != null && c.get(BiliConfig.KEY_HOME_AVATAR_PORTRAIT_ENTRY,
+                BiliConfig.defaultValueOf(BiliConfig.KEY_HOME_AVATAR_PORTRAIT_ENTRY));
     }
 
     @Override

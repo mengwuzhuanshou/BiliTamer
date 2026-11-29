@@ -103,6 +103,14 @@ public final class BiliConfig {
     public static final String KEY_FEED_CLEAN_CARD = "feed_clean_card";
     /** 禁止竖屏播放器：卡片路由 bilibili://story/<id> 改写为 bilibili://video/<id>。 */
     public static final String KEY_FEED_NO_PORTRAIT = "feed_no_portrait";
+    /** 强制竖屏播放器：卡片路由 bilibili://video/<id> 改写为 bilibili://story/<id>（与上一项互斥，上一项优先）。 */
+    public static final String KEY_FEED_FORCE_PORTRAIT = "feed_force_portrait";
+    /** 强制竖屏时给卡片补「竖屏」角标文字：只在卡片本来带理由行对象时生效。 */
+    public static final String KEY_FEED_PORTRAIT_BADGE = "feed_portrait_badge";
+
+    // ===== 顶栏头像行为：竖屏模式（Story）入口 =====
+    /** 顶栏头像点击进竖屏模式（而非「我的」）。需同时开启 KEY_HOME_AVATAR_MINE_ENTRY。 */
+    public static final String KEY_HOME_AVATAR_PORTRAIT_ENTRY = "home_avatar_portrait_entry";
     /** 关闭大卡片：移除占满整屏宽度的卡（轮播/大封面/内联播放），双列小卡不受影响。 */
     public static final String KEY_FEED_NO_LARGE_CARD = "feed_no_large_card";
 
@@ -142,12 +150,15 @@ public final class BiliConfig {
         KEY_HOME_TOPBAR_MSG_ICON,
         KEY_HOME_TOPBAR_MSG_BADGE,
         KEY_HOME_AVATAR_MINE_ENTRY,
+        KEY_HOME_AVATAR_PORTRAIT_ENTRY,
         KEY_HOME_TABBAR_RM_MSG,
         KEY_HOME_TABBAR_RM_MINE,
         KEY_FEED_BLOCK_TNAMES,
         KEY_FEED_ONLY_UGC,
         KEY_FEED_CLEAN_CARD,
         KEY_FEED_NO_PORTRAIT,
+        KEY_FEED_FORCE_PORTRAIT,
+        KEY_FEED_PORTRAIT_BADGE,
         KEY_FEED_NO_LARGE_CARD,
         KEY_PLAYER_NO_ACTIVITY_META,
         KEY_PLAYER_NO_UNDER_AD,
@@ -180,6 +191,10 @@ public final class BiliConfig {
         if (KEY_FEED_ONLY_UGC.equals(key)) return false;
         if (KEY_FEED_CLEAN_CARD.equals(key)) return false;
         if (KEY_FEED_NO_PORTRAIT.equals(key)) return false;
+        if (KEY_FEED_FORCE_PORTRAIT.equals(key)) return false;
+        if (KEY_FEED_PORTRAIT_BADGE.equals(key)) return false;
+        // 头像改行为竖屏入口：默认仍是「我的」，避免替换掉既有默认行为
+        if (KEY_HOME_AVATAR_PORTRAIT_ENTRY.equals(key)) return false;
         if (KEY_FEED_NO_LARGE_CARD.equals(key)) return false;
         if (KEY_PLAYER_NO_ACTIVITY_META.equals(key)) return false;
         if (KEY_PLAYER_NO_UNDER_AD.equals(key)) return true;

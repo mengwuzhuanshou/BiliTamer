@@ -85,13 +85,25 @@ import io.github.libxposed.api.XposedInterface;
  *     是为了「只去大卡、别动直播/广告卡」这个①给不了的诉求，也为了两条判据互相备份；
  *     取证与代价见 {@link #applyNoLargeCard}。
  *
- * 四项都会改变用户能看到/点到什么，出厂默认关。①另有安全阀：一整批都不匹配 UGC
+ *  ⑤ 强制竖屏播放器（{@code feed_force_portrait}）：③的反向——把卡片的
+ *     {@code bilibili://video/<id>} 改写成 {@code bilibili://story/<id>}，点卡即进竖屏
+ *     播放器。与③互斥，③优先。**同样只留 id、丢掉整段 query**，理由与③共用一条：
+ *     卡片自带的 preload query 是它原本那个播放器的形状，跨播放器搬会让目标页在
+ *     {@code onCreate} 炸 Dagger 作用域递归（PITFALLS #40）。代价也照抄：起播不走预载、
+ *     多 P 稿件从第一 P 解析。附带可选项 {@code feed_portrait_badge} 把「竖屏」写回
+ *     {@code rcmd_reason_style.text}，但**只在卡片本来带这个理由对象时才画得出来**。
+ *     国际版是否下发 story 路由是服务端按身份裁的：一张都没有时⑤空转、顶栏头像那个
+ *     竖屏入口的种子（{@link PortraitBridge}）也为空，两种情况日志都明写，不做假生效
+ *     （{@link #applyForcePortrait}）。
+ *
+ * 五项都会改变用户能看到/点到什么，出厂默认关。①另有安全阀：一整批都不匹配 UGC
  * 判据时不过滤并告警（宿主改口径时最坏退化成「不生效」，不会首页空白）；
  * 单卡判据读不到按「未知」保留。
  */
 public final class FeedCleanHooks {
 
-    private static final String STORY_PREFIX = "bilibili://story/";
+    /** 竖屏（Story）播放器路由前缀；{@link PortraitBridge} 也按它认种子。 */
+    public static final String STORY_PREFIX = "bilibili://story/";
     private static final String VIDEO_PREFIX = "bilibili://video/";
     /** 现场探针一批最多看几张卡（一次性日志的上界）。 */
     private static final int PROBE_CARDS = 8;
@@ -111,6 +123,16 @@ public final class FeedCleanHooks {
     private final AtomicBoolean rewriteLogged = new AtomicBoolean(false);
     /** 第一条 story 卡的写回成败（一次性；静默失败和没进来必须能区分）。 */
     private final AtomicBoolean storyDiag = new AtomicBoolean(false);
+    /** ⑤ 强制竖屏：第一条卡的原值/写回成败、首条成功、首批计数（各一次性）。 */
+    private final AtomicBoolean forceDiag = new AtomicBoolean(false);
+    private final AtomicBoolean forceLogged = new AtomicBoolean(false);
+    private final AtomicBoolean forceBatchLogged = new AtomicBoolean(false);
+    /** ⑤ 一整批一张都没改到时提示一次（静默不生效 ≠ 已生效）。 */
+    private final AtomicBoolean forceMissDiag = new AtomicBoolean(false);
+    /** ⑤ 竖屏判据探针：前 {@link #PROBE_CARDS} 张卡的判据原料只印一轮。 */
+    private final AtomicBoolean probeLogged = new AtomicBoolean(false);
+    /** ⑤ 角标：卡上没有可承载文字的理由对象时提示一次（静默跳过 ≠ 生效）。 */
+    private final AtomicBoolean badgeDiag = new AtomicBoolean(false);
     /** ④「移除后这批还剩哪些 card_type」：最多印 3 批，用来给漏网的跨列卡定名。 */
     private final java.util.concurrent.atomic.AtomicInteger largeHistBudget =
             new java.util.concurrent.atomic.AtomicInteger(3);
@@ -121,7 +143,8 @@ public final class FeedCleanHooks {
     }
 
     public void install() {
-        installGroup("feed card filter (ugc only + clean card + story route + no large card)",
+        installGroup("feed card filter (ugc only + clean card + story route + force portrait"
+                + " + no large card)",
                 new ThrowingAction() {
             @Override public void run() throws Throwable {
                 installParseFilter();
@@ -160,16 +183,26 @@ public final class FeedCleanHooks {
                             boolean ugc = api.isFeedOnlyUgcEnabled();
                             boolean clean = api.isFeedCleanCardEnabled();
                             boolean noPortrait = api.isFeedNoPortraitEnabled();
+                            boolean forcePortrait = api.isFeedForcePortraitEnabled();
                             boolean noLarge = api.isFeedNoLargeCardEnabled();
+                            // 头像的竖屏入口独立于四个清洗开关：只开它的时候也必须进这块，
+                            // 否则种子永远记不上，头像点了只会退「我的」
+                            boolean portraitEntry = api.isHomeAvatarPortraitEntry();
                             // 探针与开关无关地跑一次：关闭对照轮同样需要这份现场值域
-                            if (ugc || clean || noPortrait || noLarge || !anchorProbed.get()) {
+                            if (ugc || clean || noPortrait || forcePortrait || noLarge
+                                    || portraitEntry || !anchorProbed.get()) {
                                 List<?> items = FeedItems.findItems(api, result);
                                 if (items != null && !items.isEmpty()) {
                                     if (!anchorProbed.get()) {
                                         probeBatch(items);
                                     }
+                                    // 顶栏头像的竖屏种子：必须在任何改写之前扫，记的是原值
+                                    rememberPortraitSeed(items);
                                     if (noPortrait) {
+                                        // 用户明确要横屏时，story→video 优先于 video→story
                                         applyStoryRewrite(items);
+                                    } else if (forcePortrait) {
+                                        applyForcePortrait(items, api.isFeedPortraitBadgeEnabled());
                                     }
                                     if (noLarge) {
                                         applyNoLargeCard(items);
@@ -637,8 +670,361 @@ public final class FeedCleanHooks {
 
     /** story uri 的 id 段：{@code bilibili://story/<id>?...} 里只留 {@code <id>}。 */
     private static String idSegment(String uri) {
-        String rest = uri.substring(STORY_PREFIX.length());
+        return idSegment(uri, STORY_PREFIX);
+    }
+
+    /** 通版 id 段：{@code <prefix><id>?...} → {@code <id>}。 */
+    private static String idSegment(String uri, String prefix) {
+        String rest = uri.startsWith(prefix) ? uri.substring(prefix.length()) : uri;
         int q = rest.indexOf('?');
         return q < 0 ? rest : rest.substring(0, q);
+    }
+
+    // ===== ⑤ 首页推荐强制竖屏（feed_force_portrait）=====
+
+    /**
+     * ⑤ 的主实现：把**竖屏视频卡**的 {@code bilibili://video/<id>} 改写成
+     * {@code bilibili://story/<id>}，点卡即进竖屏播放器。
+     *
+     * <p>与③是同一处解析出口上的**反向改写**，两条互斥（③优先）。
+     *
+     * <p>**必须有竖屏判据**（v1.9.12 修正）：第一版是无差别改写，结果横屏视频也被拽进了
+     * 竖屏播放器——用户看到的正是「所有卡都变竖屏」，这是错的。竖屏播放器只对本来就竖屏
+     * 拍的稿件成立，横屏稿进去要么显示成上下黑边、要么播放器自己转横。所以这里先判
+     * {@link #portraitVerdict}，只改判成竖屏的那些；判不出来的一律不动（宁可不变，也不要
+     * 把用户的横屏视频点成竖屏）。
+     *
+     * <p>为什么同样只留 id、丢掉整段 query：③那一轮已经用两次闪退换到过这条结论——
+     * 卡片自带的 preload query 是**它原本那个播放器形状**的，跨播放器直接搬会让目标页
+     * 在 {@code onCreate} 里炸 Dagger 作用域递归（PITFALLS #40）。所以这里与③对称：
+     * 只换 scheme 前缀、只留 id 段，让竖屏页按它自己的最小路由重新解析稿件。
+     * 代价一样明写：这条卡起播不走预载，多 P 稿件从第一 P 解析。
+     */
+    private void applyForcePortrait(List<?> items, boolean badge) {
+        int rewritten = 0;
+        int scanned = 0;
+        int skipped = 0;
+        for (int i = 0; i < items.size(); i++) {
+            Object card = FeedItems.cardOf(items.get(i));
+            Object v = FeedItems.readJson(card, "uri");
+            String uri = v instanceof String ? (String) v : null;
+            if (!probeLogged.get()) {
+                probePortrait(card, uri, scanned);
+            }
+            scanned++;
+            if (uri == null || uri.startsWith(STORY_PREFIX) || !uri.startsWith(VIDEO_PREFIX)) {
+                continue; // 已经是竖屏路由，或不是 video 路由（直播/广告/番剧等）
+            }
+            Verdict verdict = portraitVerdict(card, uri);
+            if (!verdict.portrait) {
+                skipped++;
+                continue;
+            }
+            String fixed = STORY_PREFIX + idSegment(uri, VIDEO_PREFIX);
+            Field f = FeedItems.fieldByJsonName(card, "uri");
+            boolean ok = false;
+            String why = "field not found";
+            if (f != null) {
+                try {
+                    f.set(card, fixed);
+                    ok = true;
+                    why = "written";
+                } catch (Throwable t) {
+                    why = String.valueOf(t);
+                }
+            }
+            if (forceDiag.compareAndSet(false, true)) {
+                api.info("feedportrait: force-portrait first card cls=" + card.getClass().getName()
+                        + " from=" + uri + " write=" + ok + " why=" + why
+                        + " verdict=" + verdict.why);
+            }
+            if (ok) {
+                rewritten++;
+                if (forceLogged.compareAndSet(false, true)) {
+                    api.info("feedportrait: video route rewritten to the story player, e.g. "
+                            + fixed + " (" + verdict.why + ")");
+                }
+                if (badge) {
+                    applyPortraitBadge(card);
+                }
+            }
+        }
+        if (rewritten > 0 && forceBatchLogged.compareAndSet(false, true)) {
+            api.info("feedportrait: force-portrait rewrote " + rewritten + " card(s) in this batch ("
+                    + items.size() + " cards, " + skipped + " non-portrait skipped)");
+        } else if (rewritten == 0 && forceMissDiag.compareAndSet(false, true)) {
+            api.info("feedportrait: force-portrait rewrote nothing in a batch of "
+                    + items.size() + " card(s): " + skipped + " had a video route but no"
+                    + " portrait marker, the rest carry no `uri` field or already point at the"
+                    + " story player. See the `probe` lines above for the values each card"
+                    + " actually carries");
+        }
+        // 探针只印第一批：首批样本就够校准判据，之后每批都印只会刷屏。
+        // 放在这里而不是「等凑满 PROBE_CARDS 张」——首屏往往不足 8 张，等下去就永远不关。
+        if (scanned > 0) {
+            probeLogged.set(true);
+        }
+    }
+
+    /** 竖屏判定的结论 + 依据（依据进日志，用来校准判据）。 */
+    private static final class Verdict {
+        final boolean portrait;
+        final String why;
+
+        Verdict(boolean portrait, String why) {
+            this.portrait = portrait;
+            this.why = why;
+        }
+    }
+
+    /**
+     * 竖屏判定：四级判据，任一命中即定论，全都不命中按**横屏**处理（不改写）。
+     *
+     * <p>为什么是这四级、顺序为什么这样排——封面宽高比最可信也最普适：
+     *  B 站封面 URL 一律带 {@code @<宽>w_<高>h} 的裁剪段（{@code ...jpg@672w_378h_1c.webp}），
+     *  横屏聚合图是宽大于高，竖屏稿件封面的裁剪段反过来。它是**图片服务端的真实像素**，
+     *  不依赖任何一层数据模型有没有被 R8 改名。
+     *  2、3 级是播放器自己的宽高（{@code player_width/player_height}）：服务端给竖屏卡下发
+     *  的预载参数里带它们（PITFALLS #40 记的就是这条 query），uri 和 {@code args} 两处都试。
+     *  4 级是语义标记：{@code story_card_icon}（这个字段名本身就是「竖屏卡图标」）和
+     *  含 {@code story} 的 {@code card_type}。国际版把竖屏入口裁了，这几个标记很可能
+     *  一个都不下发——所以它排最后，只当补充证据，不当唯一依据。
+     *
+     * <p>判不出来就**不改**：这是本轮最要紧的一条。上一版无差别改写把横屏视频也塞进竖屏
+     * 播放器，用户直接看到了后果。宁可这一项在识别不到时不生效，也不能改错。
+     */
+    private Verdict portraitVerdict(Object card, String uri) {
+        // ① 封面裁剪段的宽高比
+        String cover = firstNonEmpty(card, "cover");
+        int[] wh = coverSize(cover);
+        if (wh != null) {
+            return new Verdict(wh[1] > wh[0], "cover " + wh[0] + "x" + wh[1]);
+        }
+        // ② uri 里的播放器宽高（竖屏卡预载参数）
+        int[] q = playerSizeFromQuery(uri);
+        if (q != null) {
+            return new Verdict(q[1] > q[0], "uri player " + q[0] + "x" + q[1]);
+        }
+        // ③ args 里的播放器宽高
+        Object args = FeedItems.readJson(card, "args");
+        if (args != null) {
+            int aw = asInt(FeedItems.readJson(args, "player_width"));
+            int ah = asInt(FeedItems.readJson(args, "player_height"));
+            if (aw > 0 && ah > 0) {
+                return new Verdict(ah > aw, "args player " + aw + "x" + ah);
+            }
+        }
+        // ④ 语义标记
+        if (FeedItems.readJson(card, "story_card_icon") != null) {
+            return new Verdict(true, "story_card_icon present");
+        }
+        String type = asString(FeedItems.readJson(card, "card_type"));
+        if (type != null && type.toLowerCase().contains("story")) {
+            return new Verdict(true, "card_type=" + type);
+        }
+        return new Verdict(false, "no portrait marker");
+    }
+
+    /** 卡片上第一个非空的封面地址（{@code cover} / {@code args.cover} 两处，宿主各版不同）。 */
+    private String firstNonEmpty(Object card, String key) {
+        String v = asString(FeedItems.readJson(card, key));
+        if (v != null && v.length() > 0) {
+            return v;
+        }
+        Object args = FeedItems.readJson(card, "args");
+        if (args != null) {
+            v = asString(FeedItems.readJson(args, key));
+            if (v != null && v.length() > 0) {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 从封面 URL 的 {@code @<宽>w_<高>h} 裁剪段取像素尺寸；没有这一段返回 null。
+     * 例：{@code https://i0.hdslb.com/bfs/archive/x.jpg@672w_378h_1c.webp} → [672, 378]。
+     * 只在 {@code @} 之后取，避免把域名/路径里的数字当尺寸。
+     */
+    private static int[] coverSize(String url) {
+        if (url == null) {
+            return null;
+        }
+        int at = url.lastIndexOf('@');
+        if (at < 0) {
+            return null;
+        }
+        String tail = url.substring(at + 1);
+        int wEnd = -1;
+        int hStart = -1;
+        for (int i = 0; i < tail.length(); i++) {
+            char c = tail.charAt(i);
+            if (c == 'w' && wEnd < 0 && i > 0 && Character.isDigit(tail.charAt(i - 1))) {
+                wEnd = i;
+            } else if (c == 'h' && wEnd > 0 && i > wEnd + 1 && Character.isDigit(tail.charAt(i - 1))) {
+                hStart = i;
+                break;
+            }
+        }
+        if (wEnd < 0 || hStart < 0) {
+            return null;
+        }
+        try {
+            int w = Integer.parseInt(tail.substring(0, wEnd));
+            int h = Integer.parseInt(tail.substring(wEnd + 1, hStart));
+            return (w > 0 && h > 0) ? new int[]{w, h} : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** uri query 里的 {@code player_width/player_height}（任一缺失返回 null）。 */
+    private static int[] playerSizeFromQuery(String uri) {
+        int q = uri.indexOf('?');
+        if (q < 0) {
+            return null;
+        }
+        int w = queryInt(uri, q, "player_width");
+        int h = queryInt(uri, q, "player_height");
+        return (w > 0 && h > 0) ? new int[]{w, h} : null;
+    }
+
+    /** 在 query 段里找 {@code key=<数字>}，找不到返回 -1。 */
+    private static int queryInt(String uri, int qStart, String key) {
+        int i = qStart;
+        int n = uri.length();
+        while (i < n) {
+            int eq = uri.indexOf('=', i);
+            if (eq < 0) {
+                return -1;
+            }
+            int amp = uri.indexOf('&', eq);
+            int end = amp < 0 ? n : amp;
+            int nameStart = uri.lastIndexOf('&', eq);
+            nameStart = nameStart < qStart ? qStart + 1 : nameStart + 1;
+            if (uri.regionMatches(nameStart, key, 0, key.length())
+                    && eq - nameStart == key.length()) {
+                try {
+                    return Integer.parseInt(uri.substring(eq + 1, end).trim());
+                } catch (Throwable t) {
+                    return -1;
+                }
+            }
+            if (amp < 0) {
+                return -1;
+            }
+            i = amp + 1;
+        }
+        return -1;
+    }
+
+    private static int asInt(Object o) {
+        return o instanceof Number ? ((Number) o).intValue() : -1;
+    }
+
+    private static String asString(Object o) {
+        return o instanceof String ? (String) o : null;
+    }
+
+    /**
+     * 一次性现场探针：把前 {@link #PROBE_CARDS} 张卡的判据原料原样打出来。
+     *
+     * <p>为什么需要：竖屏识别是**从数据形状反推**的，服务端给国际版下发的字段集只有现场
+     * 知道。没有这几行，「只改了 3 张」既可能是判据太严，也可能是这批本来就只 3 张竖屏，
+     * 用户和日志都分不清——这轮就直接吃过一次亏（上一版没有判据，用户看到的是「全被强制」）。
+     */
+    private void probePortrait(Object card, String uri, int idx) {
+        if (idx >= PROBE_CARDS || probeLogged.get()) {
+            return;
+        }
+        String type = asString(FeedItems.readJson(card, "card_type"));
+        String gotoV = asString(FeedItems.readJson(card, "card_goto"));
+        String cover = firstNonEmpty(card, "cover");
+        int[] cs = coverSize(cover);
+        int[] ps = uri == null ? null : playerSizeFromQuery(uri);
+        Verdict v = uri == null ? new Verdict(false, "no uri")
+                : (uri.startsWith(VIDEO_PREFIX) ? portraitVerdict(card, uri)
+                : new Verdict(uri.startsWith(STORY_PREFIX), "already " + shortPrefix(uri)));
+        api.info("feedportrait: probe[" + idx + "] type=" + type + " goto=" + gotoV
+                + " cls=" + card.getClass().getSimpleName()
+                + " cover=" + (cs == null ? "?" : cs[0] + "x" + cs[1])
+                + " player=" + (ps == null ? "?" : ps[0] + "x" + ps[1])
+                + " storyIcon=" + (FeedItems.readJson(card, "story_card_icon") != null)
+                + " uri=" + (uri == null ? "null" : shortPrefix(uri))
+                + " => " + (v.portrait ? "PORTRAIT" : "landscape") + " (" + v.why + ")");
+    }
+
+    private static String shortPrefix(String uri) {
+        int q = uri.indexOf('?');
+        String p = q < 0 ? uri : uri.substring(0, q);
+        return p.length() > 48 ? p.substring(0, 48) + "…" : p;
+    }
+
+    /**
+     * ⑤的附加项：给被改写成竖屏的卡补一个「竖屏」角标文字。
+     *
+     * <p>宿主这一代卡片的角标文字在 {@code rcmd_reason_style.text} / {@code
+     * left_bottom_rcmd_reason_style.text}（与②清理时清的是同一个字段），所以写回同一个位置
+     * 就是「让这一行显示竖屏」——②能把它清空并让圆角框继续画，⑤就能把它写回去。
+     *
+     * <p>**只在对象本来就在的时候生效**：对象不存在说明服务端没给这张卡配理由行，
+     * 光写 {@code text} 造不出容器（②那一轮的 A/B 已经证明这行整体渲不渲染由对象决定，
+     * 见 #REASON_KEYS）。所以这里静默跳过，不假装造得出来。
+     */
+    private void applyPortraitBadge(Object card) {
+        boolean found = false;
+        boolean wrote = false;
+        for (String key : REASON_KEYS) {
+            Object tag = FeedItems.readJson(card, key);
+            if (tag == null) {
+                continue;
+            }
+            found = true;
+            if (FeedItems.writeJson(tag, "text", "竖屏")) {
+                wrote = true;
+            }
+        }
+        if (badgeDiag.compareAndSet(false, true)) {
+            api.info("feedportrait: badge found=" + found + " wrote=" + wrote
+                    + " (found=false means this card carries no reason object to host the text;"
+                    + " found=true but wrote=false means the object has no writable `text`)");
+        }
+    }
+
+    /**
+     * 顶栏头像入口的种子：记下**这一批第一张卡**的竖屏路由。
+     *
+     * <p>必须在③/⑤改写之前跑：③开着时卡片自己的路由已被换成横屏，但用户点顶栏头像要的
+     * 仍是竖屏，所以桥里存的必须是改写前的原值。
+     *
+     * <p>两级取法，顺序不能反：
+     *  1. 先找服务端真下发的 {@code bilibili://story/<id>}——原值最可信，它的 id 段本来
+     *     就是竖屏页认的那一个。
+     *  2. 一张都没有（国际版很可能全给 {@code bilibili://video/<id>}）时，拿这一批第一张
+     *     video 卡的 id 段**合成**一条 story 路由。合成不是猜：③已用同一组 id 段把
+     *     story→video 跑通过（同一个 aid 落在横屏页），⑤再用它反向跑，说明这一段的 id
+     *     在两种播放器之间是同一个东西（PITFALLS #40 的实测结论）。
+     *     若不合成，⑤不开的时候头像入口就永远没有种子——而它恰恰是用户最常开的那个开关。
+     */
+    private void rememberPortraitSeed(List<?> items) {
+        String videoFallback = null;
+        for (int i = 0; i < items.size(); i++) {
+            Object card = FeedItems.cardOf(items.get(i));
+            Object v = FeedItems.readJson(card, "uri");
+            if (!(v instanceof String)) {
+                continue;
+            }
+            String uri = (String) v;
+            if (uri.startsWith(STORY_PREFIX)) {
+                PortraitBridge.remember(uri, true);
+                return;
+            }
+            if (videoFallback == null && uri.startsWith(VIDEO_PREFIX)) {
+                videoFallback = STORY_PREFIX + idSegment(uri, VIDEO_PREFIX);
+            }
+        }
+        if (videoFallback != null) {
+            PortraitBridge.remember(videoFallback);
+        }
     }
 }
