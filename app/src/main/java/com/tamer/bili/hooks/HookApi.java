@@ -134,6 +134,16 @@ public interface HookApi {
     /** 禁止竖屏播放：卡片路由 bilibili://story/ 改写为 bilibili://video/（默认关）。 */
     boolean isFeedNoPortraitEnabled();
 
+    /** 强制竖屏播放：卡片路由 bilibili://video/ 改写为 bilibili://story/（默认关，
+     *  与 {@link #isFeedNoPortraitEnabled()} 互斥且后者优先）。 */
+    boolean isFeedForcePortraitEnabled();
+
+    /** 强制竖屏时给卡片补「竖屏」角标文字（默认关；只在卡片带理由行对象时生效）。 */
+    boolean isFeedPortraitBadgeEnabled();
+
+    /** 顶栏头像点击进竖屏模式（Story）而不是「我的」（默认关）。 */
+    boolean isHomeAvatarPortraitEntry();
+
     /** 关闭大卡片：移除占满整屏宽度的推荐卡（默认关）。 */
     boolean isFeedNoLargeCardEnabled();
 

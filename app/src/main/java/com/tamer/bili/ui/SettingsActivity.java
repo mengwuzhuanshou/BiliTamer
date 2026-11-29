@@ -121,8 +121,17 @@ public class SettingsActivity extends Activity {
         addSwitch(BiliConfig.KEY_HOME_TOPBAR_MSG_BADGE, "顶栏「消息」图标显示未读角标", "Topbar message badge",
                 "消息图标右上角显示未读红点带数字（与消息 tab 角标同源），无未读时\n"
                 + "隐藏。需开启「顶栏消息图标」；改后需强停 B 站重开");
-        addSwitch(BiliConfig.KEY_HOME_AVATAR_MINE_ENTRY, "顶栏头像作为「我的」入口", "Avatar as Mine entry",
-                "国际版顶栏头像原本无点击行为，开启后点击头像直达「我的」页面。仅适配 6.4.0");
+        addSwitch(BiliConfig.KEY_HOME_AVATAR_MINE_ENTRY, "顶栏头像作为入口（我的 / 竖屏）",
+                "Avatar as an entry (Mine / portrait)",
+                "国际版顶栏头像原本无点击行为，开启后点头像有动作；具体进哪一页由下面\n"
+                + "「头像进竖屏模式」决定：关＝我的，开＝竖屏。两个都关则头像保持原样不响应");
+        addSwitch(BiliConfig.KEY_HOME_AVATAR_PORTRAIT_ENTRY, "头像进竖屏模式（Story）",
+                "Avatar opens portrait mode",
+                "点头像进竖屏全屏播放器（宿主自带的 StoryVideoActivity，包里就有，只是国际版\n"
+                + "没给入口）。竖屏页从当前首页推荐流的第一张竖屏卡起播，进去后可继续上下滑。\n"
+                + "若这一批推荐卡里没有任何竖屏路由（服务端按身份裁掉时可能一张都没有），\n"
+                + "会退回「我的」并在日志里写明「no feed seed」，不会硬起一个空白竖屏页。\n"
+                + "需同时开启上一项。改后需强停 B 站重开");
         addSwitch(BiliConfig.KEY_HOME_TABBAR_RM_MSG, "底栏移除「消息」tab（实验）", "Remove message tab (beta)",
                 "消息入口已上移到顶栏时移除底栏对应 tab。实验性：部分版本底栏\n"
                 + "为 Compose 直出，可能不生效；改后需强停 B 站重开");
@@ -180,6 +189,21 @@ public class SettingsActivity extends Activity {
                 + "只影响卡片跳转路由（story→video），播放页内的竖屏入口不变。改写只保留视频 id、\n"
                 + "丢掉卡片自带的预载参数（实测带着它会让横屏播放页启动即崩），代价是这类卡起播\n"
                 + "不走那条预载、多 P 稿件从第一 P 解析。改后需强停 B 站重开");
+        addSwitch(BiliConfig.KEY_FEED_FORCE_PORTRAIT, "首页竖屏视频强制竖屏播放", "Force portrait player",
+                "只对**竖屏稿件**生效：这类卡点进去走竖屏全屏播放器（国际版默认进横屏详情页）。\n"
+                + "做法是把卡片的 bilibili://video/<id> 改写成 bilibili://story/<id>，与「禁止\n"
+                + "竖屏播放器」正好相反，两项同时开时以「禁止竖屏」为准。\n"
+                + "横屏稿件一律不动——把横屏视频塞进竖屏播放器是错的，所以判据取封面裁剪段的\n"
+                + "真实宽高（@672w_378h 这种，高>宽才算竖屏），其次看播放器 player_width/\n"
+                + "player_height，再次看 story_card_icon/card_type 里的 story 标记。都判不出来\n"
+                + "就不改写。日志会为前 8 张卡打一行 probe，写明每张卡的判据原料与结论。\n"
+                + "改写只保留视频 id、丢掉卡片自带的预载参数（跨播放器带上它会崩），代价是起播\n"
+                + "不走预载、多 P 稿件从第一 P 解析。改后需强停 B 站重开");
+        addSwitch(BiliConfig.KEY_FEED_PORTRAIT_BADGE, "给竖屏卡补「竖屏」角标", "Add portrait badge",
+                "被改写成竖屏路由的卡，在推荐理由那一行写回「竖屏」两个字（与「干净的视频卡片」\n"
+                + "清的是同一个字段，所以两项一起开时角标会被清掉）。服务端没给这张卡配理由行\n"
+                + "对象时画不出来——日志里 badge found=false 就是这个意思，不会假装生效。\n"
+                + "需先开上一项");
         addSwitch(BiliConfig.KEY_FEED_NO_LARGE_CARD, "关闭大卡片", "No large cards",
                 "移除占满整屏宽度的卡（顶部轮播大图、单列大封面卡、内联播放卡），只留双列小卡。\n"
                 + "判据是卡片类型名（banner_v / large_cover / inline_av），跟「只展示 UGC」互不\n"

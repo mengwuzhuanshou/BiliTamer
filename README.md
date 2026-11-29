@@ -31,13 +31,16 @@ An LSPosed module for the **international Bilibili app** (`com.bilibili.app.in`,
 | 隐藏互动提示 Hide interaction hints | 一键三连动画/文案、投票面板、UP 关注引导气泡 / Hide triple-action animation, vote panel and follow-bubble hints | 关 off |
 | 首页不自动刷新 No home auto-refresh | 从后台/其它页面切回首页时不自动重载推荐流；下拉/点 tab/首次进入不受影响 / Skip the automatic feed reload when returning to the home page; manual refresh unaffected | 关 off |
 | 首页顶栏消息入口 Top-bar message entry | 顶栏搜索栏右侧加消息图标，未读红点带数字 / A message icon on the top bar with an unread numeric badge | 开 on（6.4.0） |
-| 首页头像→我的 Avatar as Mine entry | 顶栏头像点击投一发宿主自己的「按路由切页」动作，打开完整「我的」页（与底栏这一格画不画出来无关）/ Avatar tap dispatches the host's own route action to open the full Mine page — works whether or not the bottom bar draws that slot | 开 on（6.4.0） |
+| 首页头像→我的 Avatar as Mine entry | 顶栏头像点击投一发宿主自己的「按路由切页」动作，打开完整「我的」页（与底栏这一格画不画出来无关）；若同时开了下面「头像进竖屏模式」，头像改为进竖屏 / Avatar tap dispatches the host's own route action to open the full Mine page — works whether or not the bottom bar draws that slot; superseded by the portrait entry below when that switch is on | 开 on（6.4.0） |
+| 头像进竖屏模式 Avatar opens portrait mode | 点头像进竖屏全屏播放器（宿主的 `com.bilibili.video.story.StoryVideoActivity`，包里本来就有，只是国际版把入口裁掉了）。种子取自当前推荐流第一张卡的 `bilibili://story/<id>`（没有就由同 id 段合成），进去后可继续上下滑；一张竖屏路由都拿不到时退回「我的」并写日志，不硬起空白页 / Avatar opens the host's own story (portrait) player. The seed is the first card's story route of the current feed batch (synthesised from the same id segment when the server sends only `video/` routes); with no seed at all it falls back to Mine and says so in the log instead of opening a blank page | 关 off |
 | 首页直播板块 Live channel unlock | 国际版顶栏默认没有「直播」栏：服务端按身份裁剪下发的 tab 列表。解锁即把 `bilibili://live/home` 追加进顶栏页列表（标题与 pager 同源，不动其它 tab）/ The server trims the live channel out of the tab list for intl identities; this appends it back into the top-bar page list (titles and pager share one list) | 开 on |
 | 底栏删 tab Bottom-bar tabs | 移除「消息」tab、隐藏「我的」tab / Remove Message tab, hide Mine tab | 开 on（6.4.0） |
 | 首页推荐分区屏蔽 Feed partition blocker | 按推荐卡分区标签（tname）整卡屏蔽；词表批量输入/检索/逐词移除，无上限 / Block feed cards by partition tag; bulk-edit/search/remove word list, no limit | 空词表不生效 |
 | 首页只展示 UGC UGC-only feed | 移除官方合集/活动/直播等非用户上传卡（判据 `cardGoto=av`）；整批都不匹配时不过滤并告警，不会清空首页 / Drop non-UGC feed cards; a batch with no match is left untouched instead of blanking the feed | 关 off |
 | 干净的视频卡片 Clean video cards | 去掉卡片上的「竖屏」「1万点赞」这类角标文字与推荐理由，UP 入口沿用宿主自己的名字行（实测点它本来就进空间页）；锚点按服务端协议名定位，宿主改名不至于静默失效 / Strip the "portrait" and "10k likes" style badges and recommendation reasons from feed cards; the UP entry stays the host's own name line, which already opens the author space. Anchors resolve by protocol name so a host rename can't fail silently | 关 off |
 | 禁止竖屏播放器 No portrait player | 首页竖屏卡的跳转路由 `bilibili://story/<id>` 改写为 `bilibili://video/<id>`，落进传统横屏播放器；只保留 id、丢掉卡片自带的预载参数段（带着它会让横屏播放页在启动时崩，见 PITFALLS #40）/ Rewrite story routes on feed cards to the landscape player's own minimal route (id only — the card's preload query is dropped, because keeping it crashes the target page; see PITFALLS #40) | 关 off |
+| 强制竖屏播放器 Force portrait player | 「禁止竖屏」的反向，**只对竖屏稿件生效**：首页推荐卡的 `bilibili://video/<id>` 改写为 `bilibili://story/<id>`，点卡直接进竖屏全屏播放器。判据取封面裁剪段的真实宽高（`@672w_378h` 这种，高>宽才算竖屏），其次 `player_width/player_height`，再次 `story_card_icon`/`card_type` 的 story 标记；判不出来不改写，横屏稿一律不动。同样只保留 id、丢掉预载参数段（跨播放器带着它会崩，见 PITFALLS #40）。两项互斥，禁止竖屏优先 / The inverse of the no-portrait switch, **portrait videos only**: rewrite `bilibili://video/<id>` card routes to `bilibili://story/<id>`. Portrait is decided from the cover's real crop size (`@672w_378h`, taller than wide), then `player_width/player_height`, then story markers; no verdict means no rewrite, so landscape videos stay put. id only, preload query dropped for the same crash reason; the two switches are mutually exclusive with no-portrait winning | 关 off |
+| 强制竖屏「竖屏」角标 Portrait badge | 被改成竖屏路由的卡，把「竖屏」写回推荐理由那一行（`rcmd_reason_style.text`，与「干净卡片」清的是同一个字段）。卡片本来没有理由行对象时画不出来，日志会写 `badge skipped` / Write the "portrait" label back into the reason row of rewritten cards. Cards with no reason object can't draw it, and the log says `badge skipped` rather than pretending | 关 off |
 | 关闭大卡片 No large cards | 按 `card_type` 移除占满整屏宽度的卡（轮播 `banner_v*`、大封面 `large_cover_v*`、内联播放 `inline_av_*`），双列小卡与直播/广告卡不受影响 / Drop full-width feed cards (carousel, large-cover, inline-play) by `card_type`; two-column small cards, live and ad cards are untouched | 关 off |
 | 干掉云视听小电视 No activity overlay | 清空弹幕回包 `DmViewReply` 里的 `activity_meta` 活动浮层素材（视频内下发的活动挂件）/ Clear the `activity_meta` activity-overlay material from the dm reply | 关 off |
 | 干掉详情页广告位 No detail-page ads | 关掉播放器下方商品卡、简介区楼层广告与「视频提及」里的游戏推广卡（只摘 `MENTION_TYPE_GAME`，UP 自己的课程／充电链接不动）；**出厂默认开**，因为这些槽位是身份改写让服务端把客户端当国内版才排期下发的 / Strip the under-player product card, the description-area floor ad and game-promotion mentions (`MENTION_TYPE_GAME` only — the uploader's own course and purchase links stay); **on by default**, since these slots only appear because the identity rewrite makes the server schedule them as domestic | 开 on |
@@ -161,11 +164,21 @@ process freezing). libxposed's `onPackageReady` delivers the right classLoader i
   默认的评论区限定模式无此副作用 / The international comment area currently has no ads;
   banner ads only appear when the legacy global identity declaration is used — the default
   scoped mode has no such side effect;
-* 首页四项（只展示 UGC／干净卡片／禁止竖屏／关闭大卡片）挂在推荐流的协议解析出口上：只影响**之后
-  发出的流请求**，屏幕上已经渲染好的那批卡要等下拉刷新/切页/重进首页才会被改写 /
-  The four home-feed switches act at the protocol parse exit, so they only affect
+* 首页「六项」（只展示 UGC／干净卡片／禁止竖屏／强制竖屏／竖屏角标／关闭大卡片）挂在推荐流的协议
+  解析出口上：只影响**之后发出的流请求**，屏幕上已经渲染好的那批卡要等下拉刷新/切页/重进首页
+  才会被改写 / The six home-feed switches act at the protocol parse exit, so they only affect
   subsequent feed requests — cards already rendered change after a pull-to-refresh,
   a tab switch or a relaunch;
+* 「强制竖屏」与「头像进竖屏模式」都依赖宿主包内自带的竖屏播放器
+  （`com.bilibili.video.story.StoryVideoActivity`，国际版包里在、入口被裁）。国际版服务端若
+  对某些身份一张 `bilibili://story/` 路由都不下发，强制竖屏只能由 `video/` 的 id 段合成，
+  而合成值是否是竖屏页认的那个 id 只有在实机上点开才验得出——本版未做真机 A/B，日志会打出
+  每条的原始路由、改写结果与种子年龄，便于定位是哪一种情况 / Both the force-portrait rewrite
+  and the avatar entry lean on the host's own story player, which ships in the intl APK with its
+  entry point trimmed. When the server sends no `story/` route at all, the rewrite synthesises
+  one from the `video/` id segment; whether that id is the one the story page expects can only be
+  settled by tapping through on a device, which was not A/B'd here. Every rewrite and the seed
+  age are logged so the two cases stay distinguishable;
 * 「关闭大卡片」按 `card_type` 子串判跨列卡，值域只在 6.6.0 上取过现场样本；服务端换卡型命名后
   这一项会退化成「什么都不删」（读不到 `card_type` 的卡按未知保留，不会误删）/ The large-card
   removal matches `card_type` substrings sampled on 6.6.0 only; if the server renames card types

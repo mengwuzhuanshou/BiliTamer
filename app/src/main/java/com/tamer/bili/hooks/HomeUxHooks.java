@@ -1,6 +1,7 @@
 package com.tamer.bili.hooks;
 
 import android.app.Activity;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -36,9 +37,10 @@ import io.github.libxposed.api.XposedInterface;
 /**
  * 首页 UI 布局调整（v1.7.0）：对齐国内版布局。
  *
- *  - 顶栏左侧头像（原本无点击行为）改为「我的」入口：透明点击层盖住头像区域，
- *    点击按「动作总线派发 → 宿主路由动作 → 合成点击（按渲染快照）→ tab 服务 → 深链」
- *    逐级兜底，详见 {@link #openMineEntry}（深链只开 GeneralActivity 独立壳，排最后）。
+ *  - 顶栏左侧头像（原本无点击行为）补一个透明点击层，行为由两个开关决定：
+ *    「我的」入口（默认）与「竖屏模式」入口（{@link #openPortraitEntry}，
+ *    走 bilibili://story/&lt;id&gt;，种子来自 {@link PortraitBridge}）。
+ *    「我的」的五级兜底见 {@link #openMineEntry}（深链只开 GeneralActivity 独立壳，排最后）。
  *  - 顶栏搜索栏右侧空位加「消息」图标：点击走 bilibili://im/compat/home
  *    （实测落点=底栏「消息」同款页面）。国际版搜索区右侧本就留白（~370px），
  *    图标放右缘即呈现国内版「搜索框左缩 + 右侧消息」的观感，无需改 Compose 布局。
@@ -267,7 +269,9 @@ public final class HomeUxHooks {
                     Object result = chain.proceed();
                     try {
                         final View bar = (View) chain.getThisObject();
-                        if (bar != null && (api.isHomeTopbarMessageIcon() || api.isHomeAvatarMineEntry())) {
+                        if (bar != null && (api.isHomeTopbarMessageIcon()
+                                || api.isHomeAvatarMineEntry()
+                                || api.isHomeAvatarPortraitEntry())) {
                             bar.post(new Runnable() {
                                 @Override public void run() {
                                     try {
@@ -304,7 +308,7 @@ public final class HomeUxHooks {
         }
         float den = bar.getResources().getDisplayMetrics().density;
         final int dp = Math.max(1, Math.round(den));
-        boolean avatarEntry = api.isHomeAvatarMineEntry();
+        boolean avatarEntry = api.isHomeAvatarMineEntry() || api.isHomeAvatarPortraitEntry();
         boolean msgIcon = api.isHomeTopbarMessageIcon();
         if (!avatarEntry && !msgIcon) {
             return;
@@ -353,13 +357,18 @@ public final class HomeUxHooks {
         }
 
         if (avatarEntry) {
+            final boolean portrait = api.isHomeAvatarPortraitEntry();
             View avatar = new View(bar.getContext());
             avatar.setTag("bili_tamer_avatar_entry");
             avatar.setClickable(true);
-            avatar.setContentDescription("我的");
+            avatar.setContentDescription(portrait ? "竖屏模式" : "我的");
             avatar.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    openMineEntry(v);
+                    if (portrait) {
+                        openPortraitEntry(v);
+                    } else {
+                        openMineEntry(v);
+                    }
                 }
             });
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
@@ -422,18 +431,100 @@ public final class HomeUxHooks {
         }, 3000L);
     }
 
+    /**
+     * 顶栏头像 → 竖屏模式（{@code feed_force_portrait} 之外的第二个入口，由
+     * {@code home_avatar_portrait_entry} 单独控制）。
+     *
+     * <p>竖屏播放器是 {@code com.bilibili.video.story.StoryVideoActivity}，它只认
+     * {@code bilibili://story/<id>} 这一条路由，而且必须带一个种子 id——竖屏页自己的
+     * 推荐流是进页之后才拉的（{@code StoryVideoFragment#getFeedListData}），进页前没有 id
+     * 就起不来。种子由 {@link FeedCleanHooks} 在卡片解析出口写进 {@link PortraitBridge}，
+     * 这里是唯一取用点。
+     *
+     * <p>为什么要先判断种子再走：国际版首页如果一批卡都没下发 story 路由（服务端按身份
+     * 裁剪），这里就没有可用的起始 id。此时**不硬起**空的竖屏页（那样只会得到一片空白
+     * 或者宿主崩溃），退回「我的」并按 warn 记一笔——「入口点了没反应」和「入口点了
+     * 进了错的页」两种失败在日志里必须能分开。
+     *
+     * <p>投递两级，与顶栏消息图标同一套思路：先走 {@link #openRoute}（ACTION_VIEW + 限定
+     * 本包，交给宿主的深链中转）；国际版没有 exported 的通用 {@code bilibili://} 中转组件，
+     * 匹配不上时再 {@link #startStoryActivity} 显式点名启竖屏页（同包可启 exported="false"）。
+     * 两级都失败才退「我的」——每一级的失败各有一条日志，不会混成一句「没反应」。
+     */
+    private void openPortraitEntry(View v) {
+        String uri = PortraitBridge.storyUri();
+        if (uri == null) {
+            api.warn("homeux: portrait entry has no feed seed yet (no story route seen in this"
+                    + " home batch) -> falling back to Mine");
+            openMineEntry(v);
+            return;
+        }
+        api.info("homeux: avatar -> portrait mode " + uri + " (seed age "
+                + PortraitBridge.ageMs() + "ms)");
+        if (openRouteChecked(v, uri)) {
+            return;
+        }
+        // 一级失败：国际版没有 exported 的通用 bilibili:// 中转组件，ACTION_VIEW 可能
+        // 一个组件都匹配不上（ActivityNotFoundException）。同包内启 exported="false" 的
+        // Activity 是允许的，所以再显式点名启一次竖屏页，把路由挂在 data 上交给它自己解析。
+        if (startStoryActivity(v, uri)) {
+            return;
+        }
+        api.warn("homeux: portrait entry unavailable on this build (no route handler, no"
+                + " StoryVideoActivity) -> falling back to Mine");
+        openMineEntry(v);
+    }
+
+    /**
+     * 二级兜底：显式启动 {@code com.bilibili.video.story.StoryVideoActivity}。
+     *
+     * <p>只塞两样东西：{@code data} 放整条竖屏路由（页面自己的解析口按它取 aid），
+     * {@code jumpFrom="6"}（竖屏页 {@code onBackPressed} 里读这个键决定回哪，缺省值就是
+     * {@code "6"}，即回首页 feed）。其余入参不猜——{@code onCreate} 在 jadx 里是
+     * un-decompiled，凭空补 extra 只会制造下一次静默崩溃。
+     */
+    private boolean startStoryActivity(View v, String uri) {
+        Activity act = resolveActivity(v);
+        if (act == null) {
+            return false;
+        }
+        try {
+            // 显式组件 + data 一起给：setComponent 保证落到竖屏页，data 让它自己解析 aid。
+            // （不写 setClassName/setData —— 本仓构建桩里 Intent 只有 setComponent 这半边，
+            //   两者在真机上等价，用桩里有的那个写法省一次改工具链。）
+            Intent it = new Intent(Intent.ACTION_VIEW, Uri.parse(uri));
+            it.setComponent(new ComponentName(act.getPackageName(),
+                    "com.bilibili.video.story.StoryVideoActivity"));
+            it.putExtra("jumpFrom", "6");
+            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            act.startActivity(it);
+            api.info("homeux: portrait entry started StoryVideoActivity explicitly, data=" + uri);
+            return true;
+        } catch (Throwable t) {
+            api.error("homeux: explicit StoryVideoActivity start failed", t);
+            return false;
+        }
+    }
+
     private void openRoute(View v, String uri) {
+        openRouteChecked(v, uri);
+    }
+
+    /** 与 {@link #openRoute} 同一条路，但把「有没有组件接住」这件事回给调用方。 */
+    private boolean openRouteChecked(View v, String uri) {
         try {
             Activity act = resolveActivity(v);
             if (act == null) {
-                return;
+                return false;
             }
             Intent it = new Intent(Intent.ACTION_VIEW, Uri.parse(uri));
             it.setPackage(act.getPackageName());
             it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             act.startActivity(it);
+            return true;
         } catch (Throwable t) {
             api.error("homeux: open route failed: " + uri, t);
+            return false;
         }
     }
 

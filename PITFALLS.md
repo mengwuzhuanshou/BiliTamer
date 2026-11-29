@@ -679,3 +679,70 @@ R8 会把 trivial getter 内联成字段访问，调用图上没有那个点，�
   本地 `_player_main` 表读出 20:32 那次实际打开的是 aid=117500440218112（另一条稿件），
   于是「解锁失败」的假象是深链给的。锁区正样本的验收路径只有历史页按标题点开那一条（§55）。
 
+
+## 60. 「宿主有这个播放器」和「宿主给了这个入口」是两件事，各自要查自己的证据
+
+* 症状：国际版点首页左上角头像毫无反应；首页点推荐卡一律进横屏详情页。用户要的是
+  **顶栏头像=竖屏入口** 与 **点推荐卡进竖屏**。
+* 查「有没有播放器」查的是 **manifest**，不是路由表：`get_package_tree`(7 MB) 和整份
+  `get_android_manifest`(383 KB) 都超 token 上限，先落盘再在本地 grep，一条正则就够——
+  只搜 `[Ss]tory|ortrait|ertical` 的组件名，命中
+  `com.bilibili.video.story.StoryVideoActivity` / `StoryTransparentActivity`，
+  同时给出 `exported="false"` + `parentActivityName=MainActivityV2` + `theme=AppThemeStory`。
+  **包里在、入口被裁**，这就是要证的那句话。反过来，拿 `search_classes_by_keyword("story")`
+  搜类名是无效证据：`total=3070`，绝大多数是 `History*`（"Hi**story**"）。关键词搜索里
+  `story` 这种子串必须先想清楚会不会被别的词吃掉。
+* 「没有入口」的证据链要分三级，混在一起就会得出错误结论：
+  1. manifest 里该 Activity **没有** intent-filter（无 `<data>`/`<scheme>`）⇒ 没有系统级深链；
+  2. 全包 `android:scheme="bilibili"` 的组件只剩 webview/调试壳（`InstantEventWebActivity`、
+     `CommentV3HalfWebActivity`、`BuriedPointEnvActivity`）⇒ 没有 exported 的通用中转；
+  3. 但 `exported="false"` **不阻止同 uid 启动** ⇒ `ACTION_VIEW + setPackage(本包)` 仍可能命中，
+     显式 `setClassName(...StoryVideoActivity)` 一定可以。所以投递写成两级
+     （`openRouteChecked` → `startStoryActivity`），每一级各留一条日志。
+     把「exported=false」直接读成「起不来」，是这三条里最容易犯的错。
+* 竖屏页只需要**一个种子 id**，不需要整条 query——这条与 #40 是同一个机制的两面：
+  `StoryVideoFragment#getFeedListData` 说明推荐流是**进页之后**才拉的，
+  所以进来之前只欠一个起始稿件；而 #40 那头是「横屏页收到了竖屏形状的 preload query
+  才崩」。两边合起来才是「只换 scheme 前缀 + 只留 id」这个写法为什么既够用又安全。
+* 种子必须是**改写前**的原值：`feed_no_portrait` 开着时卡片自己的 `uri` 已经被换成横屏，
+  但用户点顶栏头像要的仍是竖屏。所以 `rememberPortraitSeed` 排在
+  `applyStoryRewrite` / `applyForcePortrait` **之前**，存的是原串。
+  顺带一个坑：那段扫描原来被包在「四个开关任一开启」的 if 里，只开「头像进竖屏」时
+  整块不进来、种子永远为空——独立开关必须进条件，否则功能一定静默不生效。
+* 服务端可能一张 `bilibili://story/` 都不下发（国际版按身份裁）。此时种子由 `video/`
+  的 id 段**合成**。这里必须写清可信度边界：同 id 段可互换只在
+  **story→video** 这个方向被实机证过（#40：同一个 aid 落在横屏页），反向是推断。
+  所以 `PortraitBridge` 区分 authoritative/合成两种源：真值可顶掉合成值，
+  否则刷新的第一批若全是 video 卡，合成值会占满 TTL 把真值挡在门外。
+* 「竖屏」角标别另造：宿主这一代卡片的角标文字就是 `rcmd_reason_style.text` /
+  `left_bottom_rcmd_reason_style.text`，②「干净卡片」清的是它，⑤写回「竖屏」用的也是它。
+  但**对象不存在就画不出来**（#REASON_KEYS 的 A/B 已证这行渲不渲染由对象决定），
+  所以写不进去时记 `badge skipped`，不假装造出了容器。
+
+## 61. 「改写正确」和「该不该改写」是两件事：没有判据的批量改写＝批量改错
+
+* 症状：v1.9.11 的 `feed_force_portrait` 装上去后，**所有**推荐卡都进了竖屏播放器——
+  横屏稿件也被拽进去了。改写本身没问题（路由确实落到了 story 页），错在**没有判据**。
+  用户的原话是「竖屏视频才强制竖屏模式，横屏别强制了」，即需求一直是「按稿件方向分流」，
+  不是「全站换播放器」。
+* 教训可以直接搬到任何"批量改写数据字段"的功能上：**先答「对哪些生效」，再答「怎么改」**。
+  上一版把「怎么改」（只留 id、丢 query）论证得很足，却把「对哪些」默认成了「全部」，
+  于是一个论证充分的实现整体作废。
+* 竖屏判据的排法（可靠 → 弱）：
+  1. **封面 URL 的裁剪段 {@code @<宽>w_<高>h}**（`...jpg@672w_378h_1c.webp`）。这是图片
+     服务端的真实像素，绕开整条数据模型：R8 改名、字段迁移、协议升级都不影响它。
+     高 > 宽即竖屏。只在 `@` 之后取，域名和路径里的数字不会误判。
+  2. `uri` query 里的 `player_width/player_height`（竖屏卡的预载参数，#40 记的就是这条）。
+  3. `args.player_width/player_height`。
+  4. `story_card_icon` 非空 / `card_type` 含 `story`——**语义标记排最后**：国际版把竖屏入口
+     裁了，这些标记很可能一个都不下发，只能当补充证据。
+* 判不出来就**不改写**。这一条的代价是「识别不到时功能等于没开」，但不改写最坏是回到
+  宿主原行为；改错最坏是用户的横屏视频被塞进竖屏播放器。两种失败不对称，所以宁可不动。
+* 必须配一次性探针：前 8 张卡打 `type/goto/cover 宽高/player 宽高/storyIcon/uri前缀/结论`。
+  没有这几行，「只改了 3 张」既可能是判据太严、也可能这批就 3 张竖屏，事后无法区分。
+  探针的关闭条件是「第一批扫完就关」，不是「凑满 8 张」——首屏常常不足 8 张，
+  等下去就永远不关，每批都刷屏。
+* 附一条与角标有关的观察：`badge found=false`（卡片没有理由行对象）和
+  `found=true wrote=false`（对象在但没有可写的 `text`）要分成两个读数印出来。
+  v1.9.11 只印了「badge skipped」一句话，用户无法判断是「这条卡没槽位」还是「写了没生效」，
+  于是只能反馈「标签无效」。**两种失败必须能分开读**——这条在本仓已经犯过三次。
