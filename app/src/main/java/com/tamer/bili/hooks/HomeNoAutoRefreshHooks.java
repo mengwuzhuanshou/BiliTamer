@@ -47,13 +47,37 @@ import io.github.libxposed.api.XposedInterface;
  * 双击 tab 和底部刷新按钮都会失效。所以维持显式名单，新增类型时靠入口日志
  * （fireCount 前 8 次必打 type=）发现漂移。
  *
- * 实现（v3）：hook 桥方法，仅当「ViewModel 已有内容」且刷新类型在上述自动名单里时短路。
- * 必须放行空状态：厂商 ROM 常在切回 App 时回收进程/重建页面，重建后 ViewModel 无内容，
- * 此时的加载虽带 AUTO_BACK 类型，却是恢复首屏的唯一途径——无条件短路会让首页一直空白。
+ * 实现（v4，两层，第一层思路对齐国内版 9.22.0）：
+ *
+ *  第一层（宿主原生，新增）：国内版设置页写的是 PegasusAutoRefreshMode（MODE_USER_CLOSE），
+ *  持久化在 DeviceConfigStore 的 PegasusDeviceWithoutFplocalConfig.autoRefreshState，
+ *  由 AutoRefreshComponent 的自动刷新入口读取后自行压制。国内版路径：
+ *  AutoRefreshSettingView 的 xab/yab -> gez1.b(MODE_USER_OPEN/USER_CLOSE)；
+ *  eez1.a()/b() 读写 KPegasusDeviceWithoutFplocalConfig.getAutoRefreshState()；
+ *  AutoRefreshComponent.g(PegasusFlush) 里 mode 为 SERVER_CLOSE/USER_CLOSE 时
+ *  对重复自动刷新不再拉取。国际版 6.9.0 是同一套架构：接口 ma61（a 写 / b 读）、
+ *  实现 ka61（classes13.dex），组件入口 E(PegasusFlush) 读字段 M 的 Lazy -> ma61.b()
+ *  （6.6.0 为 D / 接口 j；6.8.0 为 G / 接口 k）。本模块开关打开时：发现该 mode 服务的
+ *  getter 并 hook 成恒返回 MODE_USER_CLOSE，同时吞掉 setter（宿主
+ *  CommonConfigComponent 的配置回写会让 Store 反复写 SERVER_OPEN，吞掉后原生消费方
+ *  看到的就是「用户已关」）。开关关闭时两条 hook 全部走原逻辑。
+ *
+ *  第二层（保留桥拦截，v3 语义不变）：FLUSH_ON_BACK_PRESS 是宿主的一个旁路——
+ *  AutoRefreshComponent$onCreate$3$1 判完 hdu.O()==1（服务端 is_back_auto_refresh）
+ *  与 pegasus_back_refresh_cooldown_* 冷却后直接调 PegasusViewModel.J0(vm, true,
+ *  FLUSH_ON_BACK_PRESS, ...)，根本不读 mode（国内 9.22.0 同一路径，dex 实证），
+ *  只靠第一层挡不住它；AUTO_BACK_FROM_BACKGROUND 在 E 里也是 v10=true 直发，
+ *  不受 close 模式约束。所以桥拦截继续负责这四个类型（仅在 ViewModel 已有内容时），
+ *  与第一层互为兜底；老版本（无 mode 服务）也仍由第二层保持既有行为。
+ *  必须放行空状态：厂商 ROM 常在切回 App 时回收进程/重建页面，重建后 ViewModel 无内容，
+ *  此时的加载虽带 AUTO_BACK 类型，却是恢复首屏的唯一途径——无条件短路会让首页一直空白。
  */
 public final class HomeNoAutoRefreshHooks {
 
     private static final String FLUSH_CLS = "com.bilibili.pegasus.data.request.PegasusFlush";
+    private static final String MODE_CLS = "com.bilibili.pegasus.PegasusAutoRefreshMode";
+    private static final String REFRESH_COMPONENT_CLS =
+            "com.bilibili.pegasus.components.AutoRefreshComponent";
 
     /** 自动刷新类型名单；常量在宿主里改名时对应槽位为 null，由 WARN 暴露。 */
     private static final String[] AUTO_FLUSH_NAMES = {
@@ -83,6 +107,16 @@ public final class HomeNoAutoRefreshHooks {
      */
     private final java.util.concurrent.atomic.AtomicInteger fireCount =
             new java.util.concurrent.atomic.AtomicInteger(0);
+    // 第一层：宿主原生 mode 服务的发现状态（0=未装，1=已装，2=放弃）
+    private final java.util.concurrent.atomic.AtomicInteger modeState =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private final Object modeLock = new Object();
+    private final java.util.concurrent.atomic.AtomicInteger gateAttempts =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private final java.util.concurrent.atomic.AtomicBoolean gateInstalled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean modeProbe =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public HomeNoAutoRefreshHooks(HookApi api, ClassLoader cl) {
         this.api = api;
@@ -91,6 +125,7 @@ public final class HomeNoAutoRefreshHooks {
 
     public void install() {
         installVeto();
+        installModeGate();
     }
 
     private void installVeto() {
@@ -187,6 +222,205 @@ public final class HomeNoAutoRefreshHooks {
         } catch (Throwable t) {
             api.error("home: hook unavailable", t);
         }
+    }
+
+    /**
+     * 第一层：hook 宿主自动刷新组件入口，借这次调用拿到组件实例，再从它的 Lazy 字段
+     * 里发现 PegasusAutoRefreshMode 服务（不认类名/字段名，6.6.0/6.8.0/6.9.0 全部适用），
+     * 把 getter 改成开关打开时恒返回 MODE_USER_CLOSE、setter 吞掉。
+     * 入口方法结构：实例方法、返回 void、唯一参数是 PegasusFlush（6.6.0 D / 6.8.0 G / 6.9.0 E）。
+     * 入口本身不改行为——宿主自己的压制逻辑（以及本类第二层的桥拦截）继续工作。
+     */
+    private void installModeGate() {
+        if (gateInstalled.get()) return;
+        if (gateAttempts.incrementAndGet() > 30) {
+            api.warn("home: AutoRefreshComponent give up after 30 attempts (native mode layer off)");
+            return;
+        }
+        try {
+            final Class<?> comp = api.load(cl, REFRESH_COMPONENT_CLS);
+            final Class<?> flush = api.load(cl, FLUSH_CLS);
+            Method gate = null;
+            for (Method m : comp.getDeclaredMethods()) {
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                if (m.getReturnType() != void.class) continue;
+                if (m.getParameterTypes().length != 1) continue;
+                if (m.getParameterTypes()[0] != flush) continue;
+                gate = m;
+                break;
+            }
+            if (gate == null) {
+                api.warn("home: AutoRefreshComponent gate not found (void(PegasusFlush) instance method)");
+                return;
+            }
+            api.deoptimize(gate);
+            api.addHook("home: auto-refresh gate (mode discovery)", gate, new XposedInterface.Hooker() {
+                @Override public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    if (api.isNoAutoRefreshEnabled()) {
+                        ensureModeHook(chain.getThisObject());
+                    }
+                    return chain.proceed();
+                }
+            });
+            gateInstalled.set(true);
+            api.info("HomeNoAutoRefreshHooks mode gate installed -> " + comp.getName()
+                    + "." + gate.getName() + " (native PegasusAutoRefreshMode layer)");
+        } catch (ClassNotFoundException e) {
+            api.debug("home: AutoRefreshComponent not loaded yet, retry (attempt="
+                    + gateAttempts.get() + ")");
+            try {
+                api.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        installModeGate();
+                    }
+                }, 500L);
+            } catch (Throwable t) {
+                api.warn("home: mode gate retry scheduling failed: " + t);
+            }
+        } catch (Throwable t) {
+            api.warn("home: mode gate unavailable: " + t);
+        }
+    }
+
+    /**
+     * 从组件实例发现并安装 mode 服务的 getter/setter hook。
+     * 发现规则（全部按结构，不认混淆名）：
+     *  - 组件的非静态字段值（以及值上 getValue() 有结果时再剥一层 Lazy）；
+     *  - 其中某个对象带有「无参且返回 PegasusAutoRefreshMode」的实例方法 -> 就是它；
+     *  - setter 为「唯一参数是 PegasusAutoRefreshMode、返回 void」的实例方法（可缺省）。
+     */
+    private void ensureModeHook(Object component) {
+        if (modeState.get() != 0 || component == null) return;
+        synchronized (modeLock) {
+            if (modeState.get() != 0) return;
+            try {
+                Class<?> modeCls = api.load(cl, MODE_CLS);
+                Object userClose = enumValue(modeCls, "MODE_USER_CLOSE");
+                if (userClose == null) {
+                    api.warn("home: PegasusAutoRefreshMode.MODE_USER_CLOSE missing -> native mode layer off");
+                    modeState.set(2);
+                    return;
+                }
+                Object service = findModeService(component, modeCls);
+                if (service == null) {
+                    // 组件的 Lazy 也许尚未初始化出服务；下一轮入口调用再试
+                    if (modeProbe.compareAndSet(false, true)) {
+                        api.info("home[probe]: mode service not found on component yet");
+                    }
+                    return;
+                }
+                Method getter = findInstanceMethod(service.getClass(), modeCls, new Class<?>[0]);
+                if (getter == null) {
+                    api.warn("home: mode getter not found on " + service.getClass().getName()
+                            + " -> native mode layer off");
+                    modeState.set(2);
+                    return;
+                }
+                final Object closeMode = userClose;
+                api.deoptimize(getter);
+                api.addHook("home: host auto-refresh mode getter", getter, new XposedInterface.Hooker() {
+                    @Override public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        if (api.isNoAutoRefreshEnabled()) {
+                            if (modeProbe.compareAndSet(false, true)) {
+                                api.info("home[probe]: native mode getter -> MODE_USER_CLOSE ("
+                                        + chain.getThisObject().getClass().getName() + ")");
+                            }
+                            return closeMode;
+                        }
+                        return chain.proceed();
+                    }
+                });
+                Method setter = findInstanceMethod(service.getClass(), void.class, new Class<?>[]{modeCls});
+                if (setter != null) {
+                    api.deoptimize(setter);
+                    api.addHook("home: host auto-refresh mode setter", setter, new XposedInterface.Hooker() {
+                        @Override public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            if (api.isNoAutoRefreshEnabled()) {
+                                return null; // 模块开关优先，避免宿主配置回写把 Store 改回 SERVER_OPEN
+                            }
+                            return chain.proceed();
+                        }
+                    });
+                }
+                modeState.set(1);
+                api.info("home: native mode layer installed -> " + service.getClass().getName()
+                        + "." + getter.getName() + " => MODE_USER_CLOSE"
+                        + (setter != null ? "（setter 已吞）" : ""));
+            } catch (Throwable t) {
+                api.warn("home: mode hook discovery failed: " + t);
+                modeState.set(2);
+            }
+        }
+    }
+
+    /** 在组件字段里找 mode 服务：直接值或 Lazy.getValue() 结果带「无参返回 modeCls」方法。 */
+    private Object findModeService(Object component, Class<?> modeCls) {
+        for (Class<?> k = component.getClass(); k != null && k != Object.class; k = k.getSuperclass()) {
+            Field[] fields;
+            try {
+                fields = k.getDeclaredFields();
+            } catch (Throwable t) {
+                break;
+            }
+            for (Field f : fields) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) {
+                    continue;
+                }
+                Object v;
+                try {
+                    f.setAccessible(true);
+                    v = f.get(component);
+                } catch (Throwable t) {
+                    continue;
+                }
+                Object peeled = lazyValue(v);
+                if (isModeService(v, modeCls)) return v;
+                if (isModeService(peeled, modeCls)) return peeled;
+            }
+        }
+        return null;
+    }
+
+    private static Object lazyValue(Object v) {
+        if (v == null) return null;
+        try {
+            Method gv = null;
+            for (Method m : v.getClass().getMethods()) {
+                if (m.getName().equals("getValue") && m.getParameterTypes().length == 0
+                        && m.getReturnType() != void.class) {
+                    gv = m;
+                    break;
+                }
+            }
+            if (gv == null) return null;
+            gv.setAccessible(true);
+            return gv.invoke(v);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static boolean isModeService(Object o, Class<?> modeCls) {
+        return o != null && findInstanceMethod(o.getClass(), modeCls, new Class<?>[0]) != null;
+    }
+
+    /** 在类及父类里找声明实现的实例方法：返回类型/参数类型匹配（不限方法名）。 */
+    private static Method findInstanceMethod(Class<?> cls, Class<?> returnType, Class<?>[] params) {
+        for (Class<?> k = cls; k != null && k != Object.class; k = k.getSuperclass()) {
+            for (Method m : k.getDeclaredMethods()) {
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                if (m.getReturnType() != returnType) continue;
+                if (m.getParameterTypes().length != params.length) continue;
+                boolean ok = true;
+                for (int i = 0; i < params.length; i++) {
+                    if (m.getParameterTypes()[i] != params[i]) { ok = false; break; }
+                }
+                if (!ok) continue;
+                m.setAccessible(true);
+                return m;
+            }
+        }
+        return null;
     }
 
     /** 找 getState() 方法（本类或父类）。 */

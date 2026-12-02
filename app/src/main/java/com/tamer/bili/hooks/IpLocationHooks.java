@@ -367,8 +367,13 @@ public final class IpLocationHooks {
                             // 6.9.0：头提供者是 suspend 协程，写点落在 GrpcEngine.a 同步窗
                             // resume 之后（跨线程），ThreadLocal 标记得不到 ⇒ 写点拿 ctx
                             // 自持描述符自判（MossInterceptor$e.b=s1l0，dex 实证）。
+                            // 自判必须与 computeWantedService 用同一把尺：v1.9.11 这里
+                            // 只判了家族，viewunite 的 ViewProgress/AIRelateAsync 绕过
+                            // 「只武装 View」的方法门，弹幕池又被服务端裁空（§59）。
                             String[] sp = resolveServiceAndPkg(chain.getThisObject());
-                            if (sp == null || !isArmedFamily(sp[0], sp[1])) return chain.proceed();
+                            if (sp == null || !isArmedCall(sp[0], sp[1], sp[2])) {
+                                return chain.proceed();
+                            }
                             selfScope = sp[0];
                         }
                     }
@@ -438,12 +443,7 @@ public final class IpLocationHooks {
                         + (ctx != null ? ctx.getClass().getName() : String.valueOf(descArg)) + ")");
             }
             rememberService(svc, pkg);
-            if (!isArmedFamily(svc, pkg)) return null;
-            // viewunite 这一族只武装 View 一个方法。整族武装时视频弹幕直接为零——
-            // AIRelateAsync / ViewProgress 里有一个会按国内端把弹幕池裁掉，只放 View 就回来，
-            // 而详情页的解锁不受影响（同一条锁区稿件两格都能开）。
-            // 取流那族必须照常全武装：漏掉 Player 时锁区稿件详情页能开、播放器却「加载失败」。
-            if (isViewService(svc, pkg) && !isPlayerService(svc, pkg) && !"View".equals(method)) return null;
+            if (!isArmedCall(svc, pkg, method)) return null;
             if (api.isVerboseLoggingEnabled()) {
                 api.info("ip: scoped rewrite armed svc=" + svc + " method=" + method);
             } else {
@@ -464,6 +464,18 @@ public final class IpLocationHooks {
         return isReplyService(svc) || isSpaceService(svc, pkg)
                 || isHomeService(svc, pkg) || isViewService(svc, pkg)
                 || isHistoryService(svc);
+    }
+
+    /** 单次调用是否该改写——computeWantedService（拦截器入口）与 grpc 写点自判
+     *  必须共用这一把尺，两处判据一旦分叉就会出现「入口挡住了、写点又放行」。
+     *  viewunite 只武装 View 一个方法：AIRelateAsync / ViewProgress 按国内端改会让
+     *  服务端裁掉弹幕池（PITFALLS §59），只放 View 弹幕就回来，详情页解锁不受影响。
+     *  取流族（playerunite/playurl）不受方法门限制：漏掉 Player 时锁区稿件
+     *  详情页能开、播放器却「加载失败」。 */
+    private boolean isArmedCall(String svc, String pkg, String method) {
+        if (!isArmedFamily(svc, pkg)) return false;
+        if (isViewService(svc, pkg) && !isPlayerService(svc, pkg) && !"View".equals(method)) return false;
+        return true;
     }
 
     /** 从 grpc.c 上下文里解析「这一次调用自己的」服务名/包名/方法名，返回 {svc, pkg, method}；

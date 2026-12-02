@@ -679,3 +679,24 @@ R8 会把 trivial getter 内联成字段访问，调用图上没有那个点，�
   本地 `_player_main` 表读出 20:32 那次实际打开的是 aid=117500440218112（另一条稿件），
   于是「解锁失败」的假象是深链给的。锁区正样本的验收路径只有历史页按标题点开那一条（§55）。
 
+## 60. 「兜底挂基类」只罩得住会 `invoke-super` 的子类；6.9.0 的 REST 评论列表已经不存在
+
+* 排查「评论区 IP 属地偶尔不显示」时的静态结论（宿主 6.9.0，classes3.dex 的
+  `com.bilibili.app.comm.comment2.model.BiliCommentApiService`）：REST 只剩写类接口
+  （`/x/v2/reply/action|add|del|hate|top|msg_feed_list`）与单条评论详情
+  `getCommentDetail → /x/v2/reply/reply/cursor`；**列表读取的 `/x/v2/reply/main` 等已整体迁到 gRPC**
+  （`bilibili.main.community.reply.v1/v2`）。真机多个场景（热门/时间/翻页/楼中楼/动态详情/空间页/
+  冷启动首屏）**一条 REST 评论列表请求都没出现**（okhttp newCall 探针从未命中 [comment]），
+  属地显示全部正常 ⇒ 评论列表的属地只能、也确实是 gRPC 那条腿决定的，REST 参数腿与它无关。
+* 但参数腿自身有个 6.9.0 才暴露的覆盖缺口：okretro 的 f1y 子类里 **`ay8`/`blu0` 覆写
+  `addCommonParam(Map)` 时不调 `invoke-super`**（自己 put platform/access_key/brand 等），
+  挂在基类上的改写钩子对这两条实例完全不可见；`jj51`/`ols` 还各自覆写
+  `addCommonParamToUrl`/`addCommonParamToBody(Result)`，URL ThreadLocal 的记账也可能被绕开。
+  已定位的 `ay8` 使用方是账号域（`BiliAuthService`、`CountryCodeHelper$a`、`kc0/pq51/qrg1`），
+  `blu0` 由 `smali11/fe` 引用（未见评论域）。
+* 教训：`--fallback 挂基类` 不是「全量兜底」，声明类方法被 hook 只覆盖「走到 super」的调用。
+  要证明某条业务腿被罩住，得先确认该业务 Retrofit 服务用的是哪个 injector（或其 client 挂的
+  是哪个实例），再用真机探针验一次「请求出现且 map 被改写」。**别为了补覆盖率去无脑 hook 账号域
+  的 injector**——把登录/风控请求的身份也改成国内端，属于拿风险换不存在的问题。
+
+
