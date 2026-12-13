@@ -27,6 +27,22 @@ public class SettingsActivity extends Activity {
     private android.os.Handler mHandler;
     /** 等回执的时长：拉起 + Hook 应用 + 广播回来到达本进程，实测远小于这个值。 */
     private static final long ACK_WAIT_MS = 4000L;
+
+    /** 运行时本就互斥、界面上却允许两个都打开的开关对，靠这里把被压制的一方置灰。 */
+    private static final class MutexRow {
+        final String blocker;
+        final Switch sw;
+        final TextView title;
+
+        MutexRow(String blocker, Switch sw, TextView title) {
+            this.blocker = blocker;
+            this.sw = sw;
+            this.title = title;
+        }
+    }
+
+    private final java.util.ArrayList<MutexRow> mutexRows = new java.util.ArrayList<MutexRow>();
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -193,18 +209,20 @@ public class SettingsActivity extends Activity {
         addSwitch(BiliConfig.KEY_FEED_FORCE_PORTRAIT, "首页竖屏视频强制竖屏播放", "Force portrait player",
                 "只对**竖屏稿件**生效：这类卡点进去走竖屏全屏播放器（国际版默认进横屏详情页）。\n"
                 + "做法是把卡片的 bilibili://video/<id> 改写成 bilibili://story/<id>，与「禁止\n"
-                + "竖屏播放器」正好相反，两项同时开时以「禁止竖屏」为准。\n"
+                + "竖屏播放器」正好相反，开着「禁止竖屏播放器」时本项置灰不可点。\n"
                 + "横屏稿件一律不动——把横屏视频塞进竖屏播放器是错的，所以判据取封面裁剪段的\n"
                 + "真实宽高（@672w_378h 这种，高>宽才算竖屏），其次看播放器 player_width/\n"
                 + "player_height，再次看 story_card_icon/card_type 里的 story 标记。都判不出来\n"
                 + "就不改写。日志会为前 8 张卡打一行 probe，写明每张卡的判据原料与结论。\n"
                 + "改写只保留视频 id、丢掉卡片自带的预载参数（跨播放器带上它会崩），代价是起播\n"
-                + "不走预载、多 P 稿件从第一 P 解析。改后需强停 B 站重开");
+                + "不走预载、多 P 稿件从第一 P 解析。改后需强停 B 站重开",
+                BiliConfig.KEY_FEED_NO_PORTRAIT);
         addSwitch(BiliConfig.KEY_FEED_PORTRAIT_BADGE, "给竖屏卡补「竖屏」角标", "Add portrait badge",
                 "被改写成竖屏路由的卡，在推荐理由那一行写回「竖屏」两个字（与「干净的视频卡片」\n"
                 + "清的是同一个字段，所以两项一起开时角标会被清掉）。服务端没给这张卡配理由行\n"
                 + "对象时画不出来——日志里 badge found=false 就是这个意思，不会假装生效。\n"
-                + "需先开上一项");
+                + "需先开上一项",
+                BiliConfig.KEY_FEED_NO_PORTRAIT);
         addSwitch(BiliConfig.KEY_FEED_NO_LARGE_CARD, "关闭大卡片", "No large cards",
                 "移除占满整屏宽度的卡（顶部轮播大图、单列大封面卡、内联播放卡），只留双列小卡。\n"
                 + "判据是卡片类型名（banner_v / large_cover / inline_av），跟「只展示 UGC」互不\n"
@@ -276,6 +294,7 @@ public class SettingsActivity extends Activity {
         foot.setTextSize(12);
         root.addView(foot);
 
+        refreshMutex();
         persistAll(true);
         // 桥晚到兜底：冷启动注入稍慢时补推一次（幂等）
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
@@ -304,6 +323,12 @@ public class SettingsActivity extends Activity {
     }
 
     private void addSwitch(final String key, String title, String titleEn, String desc) {
+        addSwitch(key, title, titleEn, desc, null);
+    }
+
+    /** blockedBy 非空时，那个开关开着就把本行置灰且不可点；值保留，关掉 blocker 即恢复。 */
+    private void addSwitch(final String key, String title, String titleEn, String desc,
+                           final String blockedBy) {
         float den = getResources().getDisplayMetrics().density;
         final int dp = Math.max(1, Math.round(den));
 
@@ -345,13 +370,27 @@ public class SettingsActivity extends Activity {
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                 getSp().edit().putBoolean(key, isChecked).apply();
                 persistAll(false);
+                refreshMutex();
             }
         });
+        if (blockedBy != null) {
+            mutexRows.add(new MutexRow(blockedBy, sw, t1));
+        }
         row.addView(sw, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         root.addView(row, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void refreshMutex() {
+        for (int i = 0; i < mutexRows.size(); i++) {
+            MutexRow r = mutexRows.get(i);
+            boolean blocked = getSp().getBoolean(r.blocker,
+                    BiliConfig.defaultValueOf(r.blocker));
+            r.sw.setEnabled(!blocked);
+            r.title.setTextColor(Color.parseColor(blocked ? "#BBBBBB" : "#222222"));
+        }
     }
 
     private void addRadio(final String key, String title, String titleEn,

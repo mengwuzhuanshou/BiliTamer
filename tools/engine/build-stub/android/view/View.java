@@ -28,6 +28,7 @@ public class View {
     public Context getContext() { return null; }
     public Resources getResources() { return null; }
     public void setClickable(boolean clickable) { }
+    public void setEnabled(boolean enabled) { }
     public void setMinimumWidth(int minWidth) { }
     public void setBackground(android.graphics.drawable.Drawable background) { }
     public void setTag(Object tag) { }
