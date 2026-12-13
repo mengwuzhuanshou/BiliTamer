@@ -133,6 +133,8 @@ public final class FeedCleanHooks {
     private final AtomicBoolean probeLogged = new AtomicBoolean(false);
     /** ⑤ 角标：卡上没有可承载文字的理由对象时提示一次（静默跳过 ≠ 生效）。 */
     private final AtomicBoolean badgeDiag = new AtomicBoolean(false);
+    /** 竖屏种子来源（服务端下发 vs 合成）：整场会话只印一次。 */
+    private final AtomicBoolean seedDiag = new AtomicBoolean(false);
     /** ④「移除后这批还剩哪些 card_type」：最多印 3 批，用来给漏网的跨列卡定名。 */
     private final java.util.concurrent.atomic.AtomicInteger largeHistBudget =
             new java.util.concurrent.atomic.AtomicInteger(3);
@@ -738,8 +740,13 @@ public final class FeedCleanHooks {
                 }
             }
             if (forceDiag.compareAndSet(false, true)) {
+                // from= 必须截断：uri 原串实测 15814~16083 字节（卡片自带的预载 query），而
+                // 整行被 logcat 截在 4096 字节，原样打会把 write/why/verdict 整段挤出日志
+                // （v1.9.14 首测就吃在这条上，判据结论读不到）。原串长度另给一个数：
+                // 「丢掉了多大的预载参数」本身就是要看的读数。
                 api.info("feedportrait: force-portrait first card cls=" + card.getClass().getName()
-                        + " from=" + uri + " write=" + ok + " why=" + why
+                        + " from=" + shortPrefix(uri) + " [" + (uri == null ? 0 : uri.length())
+                        + " bytes, preload query dropped] write=" + ok + " why=" + why
                         + " verdict=" + verdict.why);
             }
             if (ok) {
@@ -1021,6 +1028,7 @@ public final class FeedCleanHooks {
             String uri = (String) v;
             if (uri.startsWith(STORY_PREFIX)) {
                 PortraitBridge.remember(uri, true);
+                logSeedBranch(uri, "server-delivered (authoritative)");
                 return;
             }
             if (videoFallback == null && uri.startsWith(VIDEO_PREFIX)) {
@@ -1029,6 +1037,19 @@ public final class FeedCleanHooks {
         }
         if (videoFallback != null) {
             PortraitBridge.remember(videoFallback);
+            logSeedBranch(videoFallback, "synthesised from the first video card's id");
         }
+    }
+
+    /**
+     * 种子来源必须落日志：「服务端真下发」与「自己合成」故障时处置完全不同（前者是宿主没给
+     * 入口，后者是那个 id 可能不被竖屏页认）。判据探针只覆盖前 {@link #PROBE_CARDS} 张卡、
+     * 种子扫描却覆盖整批，所以日志里没见过 story 路由 ≠ 这批没有——这条就是把推断换成读数。
+     */
+    private void logSeedBranch(String uri, String how) {
+        if (!seedDiag.compareAndSet(false, true)) {
+            return;
+        }
+        api.info("feedportrait: story seed " + how + " -> " + shortPrefix(uri));
     }
 }

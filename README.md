@@ -174,38 +174,46 @@ process freezing). libxposed's `onPackageReady` delivers the right classLoader i
   对某些身份一张 `bilibili://story/` 路由都不下发，强制竖屏只能由 `video/` 的 id 段合成，
   而合成值是否是竖屏页认的那个 id 只有在实机上点开才验得出——本版未做真机 A/B。日志分工是：
   改写这边打前 8 张卡的 `feedportrait: probe`、首卡的 `from/write/verdict` 与整批改写计数，
-  头像入口那边打 `homeux: avatar -> portrait mode … (seed age Nms)`，两边合起来才能分辨是
-  「判据没命中」还是「压根没拿到种子」/ Both the force-portrait rewrite and the avatar entry
-  lean on the host's own story player, which ships in the intl APK with its entry point trimmed.
-  When the server sends no `story/` route at all, the rewrite synthesises one from the `video/` id
-  segment; whether that id is the one the story page expects can only be settled by tapping through
-  on a device, which was not A/B'd here. The logging is split: the rewrite emits a `probe` line for
-  the first 8 cards plus the first card's `from/write/verdict` and the batch count, the avatar entry
-  emits `homeux: avatar -> portrait mode … (seed age Nms)` — together they tell "no verdict" apart
-  from "no seed";
-* 6.10.0 上这两项的现场数据已核对过（取自本机取证日志 1.9 MB／10 次冷启动，不是推断）。
-  **已证实**：推荐流解析出口是活的（`hook group ready` 10/10、`clean-card applied` 10/10、
-  `parse entry not found` 0 次）；`swa1` 卡模型带 `uri`／`cover`／`card_type`／`args`／
-  `player_args`／`rcmd_reason_style`，改写与角标都有原料；但整份日志里 `bilibili://story/`
-  **出现 0 次**，`card_type` 只见到 `small_cover_v2`／`overseas_banner_v1`／`null`（不含
-  `story`），也没有叫 `story_card_icon` 的字段名——所以四级判据的第 4 级在这一版命中不了，
-  头像入口的种子也必然走「由 video id 段合成」那一级。**未能证实**：封面 `@<宽>w_<高>h`
-  裁剪段在不在（探针不打 `cover`）、uri 那 15855 字节的尾巴里有没有 `player_width/height`
-  （日志把 uri 截到 60 字节），这两条只能开开关后读 `feedportrait: probe` 才算数。
-  `bilibili://story/<id>` 在 6.10.0 上确实能被解析到（exported 的
-  `tv.danmaku.bili.ui.intent.IntentHandlerActivity`），头像入口的一级投递就是主路 /
-  These two switches were checked against this machine's forensic log on 6.10.0 (1.9 MB, 10 cold
-  starts) rather than inferred. **Proven**: the feed parse exit is live (`hook group ready` 10/10,
-  `clean-card applied` 10/10, `parse entry not found` zero times); the `swa1` card model carries
-  `uri`/`cover`/`card_type`/`args`/`player_args`/`rcmd_reason_style`, so the rewrite and the badge
-  have material; but `bilibili://story/` appears **zero times** in the whole log, the only `card_type`
-  values seen are `small_cover_v2`/`overseas_banner_v1`/`null` (none containing `story`), and no field
-  named `story_card_icon` exists — so the verdict's 4th level can never fire on this host, and the
-  avatar entry's seed necessarily takes the "synthesise from the video id segment" level.
-  **Not proven**: whether the cover carries an `@<w>w_<h>h` crop segment (the probe doesn't print
-  `cover`) and whether the uri's 15855-byte tail carries `player_width/height` (the log truncates the
-  uri to 60 bytes); only turning the switch on and reading `feedportrait: probe` settles those.
-  `bilibili://story/<id>` does resolve on 6.10.0 (to the exported
+  种子那边打 `feedportrait: story seed <server-delivered|synthesised> -> …`（整场会话一次），
+  头像入口打 `homeux: avatar -> portrait mode … (seed age Nms)`；四者合起来才能分辨是「判据没
+  命中」「压根没拿到种子」还是「拿到了但来源是合成」/ Both the force-portrait rewrite and the
+  avatar entry lean on the host's own story player, which ships in the intl APK with its entry point
+  trimmed. When the server sends no `story/` route at all, the rewrite synthesises one from the
+  `video/` id segment; whether that id is the one the story page expects can only be settled by
+  tapping through on a device, which was not A/B'd here. The logging is split: the rewrite emits a
+  `probe` line for the first 8 cards plus the first card's `from/write/verdict` and the batch count,
+  the seed bridge emits `feedportrait: story seed <server-delivered|synthesised> -> …` once per
+  session, and the avatar entry emits `homeux: avatar -> portrait mode … (seed age Nms)` — together
+  they tell "no verdict" apart from "no seed" and from "seed came from synthesis";
+* 6.10.0 上这两项已**开着开关实测过 5 次冷启动**（此前只有取证日志 1.9 MB／10 次冷启动的旁证，
+  那批只能证明数据依赖在，证不了判据命中）。**已证实**：推荐流解析出口是活的（`hook group
+  ready` 5/5、`clean-card applied` 5/5）；四级判据里**真正生效的是第 2 级播放器宽高**——探针每张
+  卡都打得出的 `player=<宽>x<高>`，一批 11 张里 1~3 张 `2160x3840` 被判竖屏并改写、其余横屏一律
+  不动（这正是 v1.9.11 一刀切改写翻车的那个点）。第 1 级封面裁剪段 8/8 张读不到值（`cover=?`）；
+  第 4 级**结构性打不响**——探针找的是 `story_card_icon` 这个键，而宿主把同一个图标放在
+  `goto_icon` 下（类型名仍叫 `StoryCardIcon`，协议名换了、类型名没换），所以 `storyIcon=false`
+  与卡内容无关，别把它读成「这批没有竖屏卡」。角标实测 `found=false`（卡上没有承载文案的 reason
+  对象实例），在本宿主如实空转。头像种子由本版新增日志实测走「拿第一张 video 卡的 id 合成」那
+  一级，服务端一条 `bilibili://story/` 路由都没下发过。**未能证实**：点头像后是否真进竖屏页、
+  能否上下滑、合成 id 是否被竖屏页接受——这三条只能在实机上点开看。`bilibili://story/<id>` 在
+  6.10.0 上确实能被解析到（exported 的 `tv.danmaku.bili.ui.intent.IntentHandlerActivity`），
+  头像入口的一级投递就是主路 /
+  The two switches were measured with the switches **actually on**, across 5 cold starts on 6.10.0;
+  the earlier forensic log (1.9 MB, 10 cold starts) only proved the data dependencies exist, not that
+  a verdict fires. **Proven**: the feed parse exit is live (`hook group ready` 5/5, `clean-card
+  applied` 5/5), and of the four verdict levels **the player dimensions are the one that operates** —
+  `player=<w>x<h>`, which the probe prints for every card, marks 1-3 of the 11 cards in a batch as
+  `2160x3840` and rewrites exactly those while every landscape card is left alone (the failure mode
+  that made v1.9.11's blanket rewrite wrong). Level 1 (cover crop) reads nothing on 8/8 cards
+  (`cover=?`). Level 4 **cannot fire by construction**: the probe looks for the `story_card_icon` key
+  while the host carries that icon under `goto_icon` (type still named `StoryCardIcon` — the protocol
+  name changed, the type name did not), so `storyIcon=false` says nothing about the card's content and
+  must not be read as "this batch has no portrait cards". The badge measures `found=false` here (no
+  reason object to host the text) and honestly no-ops. The avatar seed is measured rather than inferred
+  to come from synthesising the first video card's id; the server sent no `bilibili://story/` route at
+  all. **Not proven**: whether tapping the avatar really opens the story player, whether it swipes,
+  and whether that synthesised id is accepted — only a device tap settles those. `bilibili://story/<id>`
+  does resolve on 6.10.0 (to the exported
   `tv.danmaku.bili.ui.intent.IntentHandlerActivity`), so the avatar entry's first delivery path is the
   main one there;
 * 「关闭大卡片」按 `card_type` 子串判跨列卡，值域只在 6.6.0 上取过现场样本；服务端换卡型命名后

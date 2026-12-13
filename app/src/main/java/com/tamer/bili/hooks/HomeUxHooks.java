@@ -469,8 +469,12 @@ public final class HomeUxHooks {
         int attempt = tabRemovalAttempts.incrementAndGet();
         if (attempt > READY_RETRY_MAX) {
             tabRemovalPassActive.set(false);
-            api.warn("homeux: tab removal gave up after " + READY_RETRY_MAX
-                    + " attempts (main fragment never became ready)");
+            // khome 那条腿已武装 = 底栏已经被它改掉，本腿转满窗口也不算失败：6.10.0 上
+            // main2 结构性地永远不 ready，无条件 warn 会让每次冷启动报一条假失败。
+            if (!khomeFilterArmed.get()) {
+                api.warn("homeux: bottom bar tab removal gave up after " + READY_RETRY_MAX
+                        + " attempts (khome filter not armed and main2 fragment never became ready)");
+            }
             return;
         }
         boolean done;
@@ -1046,10 +1050,13 @@ public final class HomeUxHooks {
             return false;
         }
         final ClassLoader uiCl = mainFrag.getClass().getClassLoader();
-        api.info("homeux: live MainFragment loader=" + loaderTag(uiCl));
         if (main2FunnelsDone.compareAndSet(false, true)) {
             mainUiLoader = uiCl;
             onMainUiLoader(uiCl);
+            // 只能印一次：本方法在补试循环里每轮都会走到这里。v1.9.13 把一次性 postDelayed
+            // 换成 500ms×60 补试后，这行跟着变成每轮一行——实测一次冷启动刷了 46 行，
+            // 而它原本每场会话只该有一行（旧实现只跑一次，所以看不出来）。
+            api.info("homeux: live MainFragment loader=" + loaderTag(uiCl));
         }
         // fragment 已进树、但视图还没建 / 还没走到 onResume 时，pm() 没有可重建的底栏
         // （早调用还会撞上宿主自己的底栏初始化）。这一轮先不动模型，等就绪再进来。
