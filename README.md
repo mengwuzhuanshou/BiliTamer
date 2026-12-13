@@ -188,11 +188,13 @@ process freezing). libxposed's `onPackageReady` delivers the right classLoader i
 * 6.10.0 上这两项已**开着开关实测过 5 次冷启动**（此前只有取证日志 1.9 MB／10 次冷启动的旁证，
   那批只能证明数据依赖在，证不了判据命中）。**已证实**：推荐流解析出口是活的（`hook group
   ready` 5/5、`clean-card applied` 5/5）；四级判据里**真正生效的是第 2 级播放器宽高**——探针每张
-  卡都打得出的 `player=<宽>x<高>`，一批 11 张里 1~3 张 `2160x3840` 被判竖屏并改写、其余横屏一律
-  不动（这正是 v1.9.11 一刀切改写翻车的那个点）。第 1 级封面裁剪段 8/8 张读不到值（`cover=?`）；
+  卡都打得出的 `player=<宽>x<高>`，一批 11 张里改写 **0~3 张**——5 条批次汇总行分别是 0／1／1／2／3
+  张（第 4 次冷启动跑了两批；第 3 次的采集窗口太短，只有 5 条探针行、没有批次汇总行），判竖屏的实测
+  高宽比有 `2160x3840`／`1080x1920`／`720x960` 三种而**不是单一值**，横屏一律不动（这正是 v1.9.11
+  一刀切改写翻车的那个点）。第 1 级封面裁剪段在 5 次累计的 39 条探针行上**全部**读不到值（`cover=?`）；
   第 4 级**结构性打不响**——探针找的是 `story_card_icon` 这个键，而宿主把同一个图标放在
   `goto_icon` 下（类型名仍叫 `StoryCardIcon`，协议名换了、类型名没换），所以 `storyIcon=false`
-  与卡内容无关，别把它读成「这批没有竖屏卡」。角标实测 `found=false`（卡上没有承载文案的 reason
+  （也是 39/39）与卡内容无关，别把它读成「这批没有竖屏卡」。角标实测 `found=false`（卡上没有承载文案的 reason
   对象实例），在本宿主如实空转。头像种子由本版新增日志实测走「拿第一张 video 卡的 id 合成」那
   一级，服务端一条 `bilibili://story/` 路由都没下发过。**未能证实**：点头像后是否真进竖屏页、
   能否上下滑、合成 id 是否被竖屏页接受——这三条只能在实机上点开看。`bilibili://story/<id>` 在
@@ -202,13 +204,16 @@ process freezing). libxposed's `onPackageReady` delivers the right classLoader i
   the earlier forensic log (1.9 MB, 10 cold starts) only proved the data dependencies exist, not that
   a verdict fires. **Proven**: the feed parse exit is live (`hook group ready` 5/5, `clean-card
   applied` 5/5), and of the four verdict levels **the player dimensions are the one that operates** —
-  `player=<w>x<h>`, which the probe prints for every card, marks 1-3 of the 11 cards in a batch as
-  `2160x3840` and rewrites exactly those while every landscape card is left alone (the failure mode
-  that made v1.9.11's blanket rewrite wrong). Level 1 (cover crop) reads nothing on 8/8 cards
-  (`cover=?`). Level 4 **cannot fire by construction**: the probe looks for the `story_card_icon` key
-  while the host carries that icon under `goto_icon` (type still named `StoryCardIcon` — the protocol
-  name changed, the type name did not), so `storyIcon=false` says nothing about the card's content and
-  must not be read as "this batch has no portrait cards". The badge measures `found=false` here (no
+  `player=<w>x<h>`, which the probe prints for every card, rewrites **0-3** of the 11 cards in a batch
+  - the five batch summary lines read 0/1/1/2/3 (the 4th cold start ran two batches; the 3rd one's
+  capture window was too short to reach a summary line) - while every landscape card is left alone, and
+  the portrait aspect ratios measured are `2160x3840`, `1080x1920` and `720x960`, **not a single value**
+  (the failure mode that made v1.9.11's blanket rewrite wrong). Level 1 (cover crop) reads nothing on
+  all 39 probe lines across the 5 runs (`cover=?`). Level 4 **cannot fire by construction**: the probe
+  looks for the `story_card_icon` key while the host carries that icon under `goto_icon` (type still
+  named `StoryCardIcon` - the protocol name changed, the type name did not), so `storyIcon=false`
+  (also 39/39) says nothing about the card's content and must not be read as "this batch has no
+  portrait cards". The badge measures `found=false` here (no
   reason object to host the text) and honestly no-ops. The avatar seed is measured rather than inferred
   to come from synthesising the first video card's id; the server sent no `bilibili://story/` route at
   all. **Not proven**: whether tapping the avatar really opens the story player, whether it swipes,
