@@ -1,5 +1,14 @@
 # BiliTamer Release notes
 
+## v1.9.14
+
+* **竖屏播放（三项，默认全关）/ Portrait playback (three switches, all off)**: 顶栏头像可改为进宿主的竖屏播放器（而不是「我的」）；首页竖屏稿件可强制走竖屏播放器、横屏稿件一律不动；被改写的卡可补回「竖屏」角标。竖屏判据取封面裁剪段真实宽高，其次播放器宽高，再次 story 标记，判不出来就不改写。
+  / The avatar can open the host's story player instead of Mine; portrait feed cards can be forced into it while landscape cards are left alone; rewritten cards can get the "portrait" label back. Portrait is decided from the cover's real crop size, then the player dimensions, then story markers — no verdict means no rewrite.
+* **验证状态 / Verified status**: 6.10.0 上核对了数据依赖（推荐流解析出口 10 次冷启动全活，卡模型带 `uri`/`cover`/`card_type`/`args`/`rcmd_reason_style`），但**未做真机 A/B**：三项开关打开后是否真进竖屏页、能否上下滑都还没验。另实测整份日志 0 条 `bilibili://story/` 路由，故这台头像入口必然走「由 video id 合成」那一级，合成 id 是否被竖屏页接受属推断。
+  / Data dependencies checked on 6.10.0 (the feed parse exit fired in all 10 cold starts; the card model carries `uri`/`cover`/`card_type`/`args`/`rcmd_reason_style`), but **no device A/B** — whether tapping through actually opens the story player and swipes is unverified. Ten cold starts produced zero `bilibili://story/` routes, so on this host the avatar entry necessarily synthesises one from the video id, and whether the story page accepts that id is an inference.
+* **致谢 / Credit**: 感谢 @1812z 提出 [PR #17](https://github.com/mengwuzhuanshou/BiliTamer/pull/17)，竖屏播放器投递、四级判据与种子桥的思路全部采纳；其「manifest 里没有 exported 通用中转」一条在 6.10.0 上被 `cmd package query-activities` 测伪，投递改为以路由解析为主路、显式组件名为兜底，细节见 PITFALLS #61。
+  / Thanks to @1812z for [PR #17](https://github.com/mengwuzhuanshou/BiliTamer/pull/17); its story-player delivery, four-level verdict and seed bridge are all kept. Its claim that no exported `bilibili://` relay exists was disproved on 6.10.0 by `cmd package query-activities`, so delivery now leads with the route resolver and falls back to the explicit component — see PITFALLS #61.
+
 ## v1.9.13
 
 * **进主页底栏不再干等两三秒 / Bottom bar settles with the first screen instead of 2-3 s in**: 底栏删 tab 与 khome 模型发现各排了一个「先盲等」的一次性定时器（3000ms / 首探 2500ms）——钩子本身在 `onPackageReady` 就装好了，晚的是我们自己排的表。现在改成事件驱动：VM 构造返回即同步探一次，未就绪才按 500ms×60 补试（30 秒窗口覆盖住旧实现的 32.5 秒，慢网首屏不回退）；删 tab 在顶栏一出现就试，并用 `getView()`/`isResumed()` 把 fragment 未就绪时的 `pm()` 重建挡在前面。真机基线（荣耀 6.10.0 + 模块 1.9.12，采集器 10 次冷启动）实测 `filter armed` 全落在 +2512~2539ms、底栏真正变化落在 +3092~5795ms，与两个定时器分毫不差。**修后时延未复验**：荣耀那台由隔壁项目在用，不 force-stop 宿主；待它下次自然启动后从采集器日志补测。

@@ -699,4 +699,105 @@ R8 会把 trivial getter 内联成字段访问，调用图上没有那个点，�
   是哪个实例），再用真机探针验一次「请求出现且 map 被改写」。**别为了补覆盖率去无脑 hook 账号域
   的 injector**——把登录/风控请求的身份也改成国内端，属于拿风险换不存在的问题。
 
+## 61. 「宿主有这个播放器」和「宿主给了这个入口」是两件事，各自要查自己的证据（v1.9.14，@1812z 的 PR #17）
+
+* 症状：国际版点首页左上角头像毫无反应；首页点推荐卡一律进横屏详情页。用户要的是
+  **顶栏头像＝竖屏入口** 与 **点推荐卡进竖屏**。
+* 查「有没有播放器」查的是 **manifest**，不是路由表：`get_package_tree`(7 MB) 和整份
+  `get_android_manifest`(383 KB) 都超 token 上限，先落盘再在本地 grep，一条正则就够——
+  只搜 `[Ss]tory|ortrait|ertical` 的组件名，命中
+  `com.bilibili.video.story.StoryVideoActivity` / `StoryTransparentActivity`，
+  同时给出 `exported="false"` + `parentActivityName=MainActivityV2` + `theme=AppThemeStory`。
+  **包里在、入口被裁**，这就是要证的那句话。反过来，拿 `search_classes_by_keyword("story")`
+  搜类名是无效证据：`total=3070`，绝大多数是 `History*`（"Hi**story**"）。关键词搜索里
+  `story` 这种子串必须先想清楚会不会被别的词吃掉。
+* **本地 grep manifest 有个必踩的坑**：解压出来的 `AndroidManifest.xml` 字符串池是
+  **UTF-16**，不是 UTF-8。直接按 UTF-8 字节搜 `StoryVideo` 会得到**全 0 命中**，
+  而全 0 命中长得跟「这个类不存在」一模一样。要用 `s.encode("utf-16-le")` 去搜，
+  并且**必须带控制串验证搜索本身是活的**：本轮在 6.9.0 上
+  `bilibili`=708、`IntentHandlerActivity`=1、`story`=18、`video`=25，
+  这些非 0 数才证明「搜不到 X」是结论而不是工具坏了。
+  （6.6.0 与 6.9.0 都声明了 `com.bilibili.video.story.StoryVideoActivity`，类名跨版本稳定。）
+* **「没有 exported 的通用中转」这条推理在 6.10.0 上被直接测伪。** 判「系统能不能投一条
+  `bilibili://…` 路由」的**直接**判据是问系统，不是读 manifest 文本：
+  `cmd package query-activities -a android.intent.action.VIEW -d 'bilibili://story/831430237'`
+  返回 3 个组件，第一个是 `tv.danmaku.bili.ui.intent.IntentHandlerActivity`，
+  `enabled=true exported=true`，与 `bilibili://video/…`、`bilibili://podcast/1` 完全同一形状。
+  这与「manifest 里搜 `android:scheme="bilibili"` 只剩 webview/调试壳」**不矛盾**：
+  前者找的是**声明式** intent-filter，而这个宿主的 story 路由是**代码里中转**的
+  （`IntentHandlerActivity` 是个通用 dispatch 壳，scheme 由它内部再分）。
+  教训：**「声明层面没有」推不出「运行时解析不到」**；manifest 只能答「组件存不存在、
+  exported 是什么」，答「路由通不通」必须用 `cmd package query-*`。
+* 投递仍写两级，但理由换了：一级 `openRouteChecked`（`ACTION_VIEW` + `setPackage(本包)`）
+  在 6.10.0 上就是主路（已证）；二级 `startStoryActivity` 显式点名
+  `com.bilibili.video.story.StoryVideoActivity` 兜的是**别的版本**（6.6.0/6.9.0 有声明）。
+  两级都留是因为**证据是版本相关的**，不是因为「可能哪一级会失效」。
+  另记一条易错读法：`exported="false"` **不阻止同 uid 启动**，把它读成「起不来」是错的。
+* 竖屏页只需要**一个种子 id**，不需要整条 query——这条与 #40 是同一机制的两面：
+  `StoryVideoFragment#getFeedListData` 说明推荐流是**进页之后**才拉的，
+  所以进来之前只欠一个起始稿件；而 #40 那头是「横屏页收到了竖屏形状的 preload query
+  才崩」。两边合起来才是「只换 scheme 前缀 + 只留 id」这个写法为什么既够用又安全。
+* 种子必须是**改写前**的原值：`feed_no_portrait` 开着时卡片自己的 `uri` 已经被换成横屏，
+  但用户点顶栏头像要的仍是竖屏。所以 `rememberPortraitSeed` 排在
+  `applyStoryRewrite` / `applyForcePortrait` **之前**，存的是原串。
+  顺带一个坑：那段扫描原来被包在「四个开关任一开启」的 if 里，只开「头像进竖屏」时
+  整块不进来、种子永远为空——**独立开关必须进条件，否则功能一定静默不生效**。
+  反向的坑也踩过一次：把 `rememberPortraitSeed(items)` 无条件放进解析出口，
+  开关全关时等于在推荐流热路径上逐批逐卡读一遍 `uri`，白花成本。要按开关门。
+* **6.10.0 实测：整份取证日志 1.9 MB／10 次冷启动里 `bilibili://story/` 出现 0 次。**
+  所以「合成种子」在这台**不是边角情况，而是唯一路径**——`PortraitBridge` 里
+  authoritative／合成两套源的区分，在这台永远只用得上合成那套。#40 只证过
+  **story→video** 方向同 id 段可互换，**video→story 是推断**；这条推断在本机就是主路，
+  风险等级要按主路算，不能按「兜底没命中」算。设置项文案与 README 都已按这条改过
+  （原文案写的是「没有竖屏路由就退回我的」，与代码实际行为不符：代码会先合成，
+  只有连 `video/` 卡都没有时才退）。
+* 「竖屏」角标别另造：宿主这一代卡片的角标文字就是 `rcmd_reason_style.text` /
+  `left_bottom_rcmd_reason_style.text`（`REASON_KEYS` 只有这两个），②「干净卡片」清的是它，
+  ⑤写回「竖屏」用的也是它。但**对象不存在就画不出来**（#REASON_KEYS 的 A/B 已证这行渲不渲染
+  由对象决定），所以写不进去时打一次 `feedportrait: badge found=false` 说明原因。
+
+## 62. 「改写正确」和「该不该改写」是两件事：没有判据的批量改写＝批量改错（v1.9.14，@1812z 的 PR #17）
+
+* 症状：v1.9.11 的 `feed_force_portrait` 装上去后，**所有**推荐卡都进了竖屏播放器——
+  横屏稿件也被拽进去了。改写本身没问题（路由确实落到了 story 页），错在**没有判据**。
+  用户的原话是「竖屏视频才强制竖屏模式，横屏别强制了」，即需求一直是「按稿件方向分流」，
+  不是「全站换播放器」。
+* 教训可以直接搬到任何"批量改写数据字段"的功能上：**先答「对哪些生效」，再答「怎么改」**。
+  上一版把「怎么改」（只留 id、丢 query）论证得很足，却把「对哪些」默认成了「全部」，
+  于是一个论证充分的实现整体作废。
+* 竖屏判据的排法（可靠 → 弱）：
+  1. **封面 URL 的裁剪段 `@<宽>w_<高>h`**（`...jpg@672w_378h_1c.webp`）。这是图片
+     服务端的真实像素，绕开整条数据模型：R8 改名、字段迁移、协议升级都不影响它。
+     高 > 宽即竖屏。只在 `@` 之后取，域名和路径里的数字不会误判。
+  2. `uri` query 里的 `player_width/player_height`（竖屏卡的预载参数，#40 记的就是这条）。
+  3. `args.player_width/player_height`。
+  4. `story_card_icon` 非空 / `card_type` 含 `story`——**语义标记排最后**：国际版把竖屏入口
+     裁了，这些标记很可能一个都不下发，只能当补充证据。
+* **6.10.0 现场核对（`swa1` 卡模型，取证日志）**：
+  * 第 4 级**已证死**。`swa1` 的 `@SerializedName` 全集里没有 `story_card_icon`
+    （只有 `goto_icon:StoryCardIcon`，那是图标类型不是竖屏标记）；100 张卡样本里
+    `card_type` 只出现 `small_cover_v2`(70)／`overseas_banner_v1`(10)／`null`(20)，
+    无一含 `story`。
+  * 第 1、2 级**未证**，而且**差点被自己读成已证伪**：grep 整份日志 `player_width` 得 0 次，
+    看起来像判据无效——实际是本仓日志把 `uri` 截到 60 字节（实测总长 **15855 字节**），
+    尾巴根本没进日志；`cover` 则压根不在 `card[i]` 行的字段集里。
+    要判这两级只能开开关读 `feedportrait: probe` 的 `cover=WxH`／`player=WxH` 两栏。
+  * 元级教训：**拿日志做判据核对之前，先确认日志把那个字段打全了没有**。
+    截断/缺列造成的假阴性，与「这个值真的不存在」在 grep 结果里长得完全一样。
+  * 数据依赖是齐的：`swa1` 带 `uri:String`／`cover:String`／`card_type:String`／
+    `args:ds3`／`player_args:PlayerArgs`／`rcmd_reason_style:imf1`，
+    解析出口也是活的（`hook group ready` 10/10、`clean-card applied` 10/10、
+    `parse entry not found` 0 次）。所以 README 里「只在 6.6.0 验证过、换代后静默不生效」
+    那条告警对 6.10.0 **不成立**。
+* 判不出来就**不改写**。这一条的代价是「识别不到时功能等于没开」，但不改写最坏是回到
+  宿主原行为；改错最坏是用户的横屏视频被塞进竖屏播放器。两种失败不对称，所以宁可不动。
+* 必须配一次性探针：前 8 张卡打 `type/goto/cls/cover 宽高/player 宽高/storyIcon/uri 前缀/结论(依据)`。
+  没有这几行，「只改了 3 张」既可能是判据太严、也可能这批就 3 张竖屏，事后无法区分。
+  探针的关闭条件是「第一批扫完就关」，不是「凑满 8 张」——首屏常常不足 8 张，
+  等下去就永远不关，每批都刷屏。
+* 附一条与角标有关的观察：`badge found=false`（卡片没有理由行对象）和
+  `found=true wrote=false`（对象在但没有可写的 `text`）要分成两个读数印出来。
+  v1.9.11 只印了「badge skipped」一句话，用户无法判断是「这条卡没槽位」还是「写了没生效」，
+  于是只能反馈「标签无效」。**两种失败必须能分开读**——这条在本仓已经犯过三次。
+
 
