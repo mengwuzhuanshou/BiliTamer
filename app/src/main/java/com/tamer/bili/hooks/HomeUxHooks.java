@@ -1858,6 +1858,7 @@ public final class HomeUxHooks {
     // ===== 底栏渲染级隐藏「我的」（数据保留，头像真实派发可用）=====
 
     private final AtomicBoolean renderFilterLogged = new AtomicBoolean(false);
+    private final AtomicBoolean renderNoMatchLogged = new AtomicBoolean(false);
 
     /** 底栏容器类所在包的候选单字母类名（6.7.1 实测容器在 j，历史版本在 g）。 */
     private static final String[] BOTTOMTAB_CANDIDATES = {
@@ -1867,29 +1868,36 @@ public final class HomeUxHooks {
     // Function1,Function4,qza1,Z,Function1,vza1,Composer,int)——11 参形状与旧版逐位同
     // （p1=List、p9=Composer、p10=int），由 HomeBottomTabContainerKt$...$3$1$1 指针
     // lambda 的字段 a 读取点 c1d0#invoke 反查构造点定位（dexsite 实证唯一）。
-    private static final String[] BOTTOMTAB_FLAT_CANDIDATES = { "e1d0" };
+    // 6.10.0 又是扁平名 yy40#a(auo0,List,Function1,Function1,Function4,wu01,Z,Function1,
+    // dv01,Composer,int)（classes13 实证：yy40 构造 wy40，wy40 字段 b 就是那份 List，
+    // 且 wy40 里唯一一处真名引用是 HomeBottomTabContainerKt$...$3$1$1 的单例字段）。
+    // 注意门面真名 HomeBottomTabContainerKt 本身在 6.10.0 已不存在（只剩两个内层 lambda
+    // 类名），所以别拿真名当锚点；能靠的只有「扁平类名 + List/Composer 形状」。
+    private static final String[] BOTTOMTAB_FLAT_CANDIDATES = { "yy40", "e1d0" };
 
     /**
-     * 底栏渲染隐藏：HomeBottomTabContainerKt（类名每轮漂移，见 {@link #BOTTOMTAB_CANDIDATES}）
-     * 的容器 Compose 函数 a(11参, p1=List tabs, p9=Composer, p10=int)。BEFORE 把 List
-     * 参数换成去掉「我的」的副本——只影响画出来的 tab，数据列表/pager 里「我的」页原样保留，
-     * 头像仍可由动作总线派发（6.4.0/6.5.0 的 {@code w0(FC1.c(mineSlotIndex)))）或宿主路由动作
+     * 底栏渲染隐藏：容器 Compose 函数收到的 tab 列表，BEFORE 换成去掉「我的」的副本——
+     * 只影响画出来的 tab，数据列表/pager 里「我的」页原样保留，头像仍可由动作总线派发
+     * （6.4.0/6.5.0 的 {@code w0(FC1.c(mineSlotIndex)))）或宿主路由动作
      * （{@link #dispatchMineRoute}）打开完整页。
      * 若被删项恰是选中项（头像刚派发过），用 KC1.d 自家 copy 工厂
      * d.a(item,null,null,true,false,65519) 克隆首项置选中，避免底栏无高亮。
      *
+     * 锚点按形状认，不写死参数位次：6.9.0 那版写死「11 参 / List 在 arg1 / Composer 在 arg9」，
+     * 一旦 R8 挪了位次或换了类名，整条腿就静默不装（日志只有一句 "container fn not found"），
+     * 「我的」一路裸奔到用户眼前。现在改成「候选类里凡是有 List 参 + Composer 参的方法都挂」，
+     * 再由钩子内部按**元素类**（{@link #khomeTabItemCls}，发现阶段每轮重新锁定）认出哪一份
+     * List 才是底栏 tab 列表；认不出就原样放行，宁可漏挂也不误伤 pager 的列表，并且会留一句
+     * 一次性诊断（{@link #renderNoMatchLogged}）说明「挂上了但没认出列表」，不再静默。
+     *
      * 这个钩子同时是**渲染快照**唯一的写入点（renderedTabCount / renderedMineIndex）：
      * 隐藏之后底栏那一帧到底画几格、「我的」在不在里面，只有这里知道，
      * 头像的合成点击必须按这份快照定位（按数据层槽位算就会点到左边那一格，
-     * 6.6.0 实机就是这么点进动态页的）。6.5.0 起容器 lambda 化且首帧即捕获 List，
-     * 渲染级隐藏存在首帧竞态、11 参签名也没了——新版上本 hook 认不到签名就不装，
-     * 快照保持 -1（=未知），合成点击自然不会被误用。
+     * 6.6.0 实机就是这么点进动态页的）。
      */
     private void installBottomBarRenderFilter(ClassLoader loader) throws Throwable {
-        // 容器类名每轮混淆都会挪（6.4/6.5 是 bottomtab.g，6.7.1 是 bottomtab.j，而 g 在
-        // 6.7.1 里是个 Function3 lambda），所以按签名找、不按类名找。
-        Method target = null;
-        Class<?> owner = null;
+        // 容器类名每轮混淆都会挪（6.4/6.5 是 bottomtab.g，6.7.1 是 bottomtab.j，6.9.0/6.10.0
+        // 是扁平名），所以按签名找、不按类名认：类名只用来把扫描范围收窄到几个候选。
         java.util.List<String> names = new java.util.ArrayList<String>();
         for (String simple : BOTTOMTAB_CANDIDATES) {
             names.add("tv.danmaku.bili.khome.widget.bottomtab." + simple);
@@ -1897,6 +1905,8 @@ public final class HomeUxHooks {
         for (String flat : BOTTOMTAB_FLAT_CANDIDATES) {
             names.add(flat);
         }
+        java.util.List<Method> targets = new java.util.ArrayList<Method>();
+        StringBuilder sigs = new StringBuilder();
         for (String name : names) {
             Class<?> c;
             try {
@@ -1905,65 +1915,131 @@ public final class HomeUxHooks {
                 continue;
             }
             for (Method mm : c.getDeclaredMethods()) {
-                Class<?>[] ps = mm.getParameterTypes();
-                if (ps.length == 11 && ps[1] == List.class
-                        && ps[9].getName().contains("Composer") && ps[10] == int.class) {
-                    target = mm;
-                    owner = c;
-                    break;
+                if (!hasListAndComposer(mm.getParameterTypes())) {
+                    continue;
                 }
-            }
-            if (target != null) {
-                break;
+                targets.add(mm);
+                sigs.append("\n  ").append(c.getName()).append('.')
+                        .append(java.util.Arrays.toString(mm.getParameterTypes()));
             }
         }
-        if (target == null) {
-            api.warn("khome: bottom tab container fn (11-arg) not found in "
-                    + "tv.danmaku.bili.khome.widget.bottomtab.* -> render-level mine hide not"
-                    + " effective on this version, skip; mine tab stays default-visible");
+        if (targets.isEmpty()) {
+            api.warn("khome: bottom tab container fn (List+Composer) not found in bottomtab.*/"
+                    + BOTTOMTAB_FLAT_CANDIDATES[0] + " -> render-level mine hide not effective"
+                    + " on this version, skip; mine tab stays default-visible");
             return;
         }
-        api.deoptimize(target);
-        api.addHook("khome: bottom tab render", target, new XposedInterface.Hooker() {
-            @Override public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                try {
-                    Object listObj = chain.getArg(1);
-                    if (listObj instanceof List && !((List<?>) listObj).isEmpty()) {
-                        List<?> list = (List<?>) listObj;
-                        int mineIdx = renderedIndexOfMine(list);
-                        if (!api.isHomeTabbarRemoveMine() || mineIdx < 0) {
-                            // 不隐藏（或这帧里压根没有「我的」）：画的就是这份列表。
-                            renderedTabCount = list.size();
-                            renderedMineIndex = mineIdx;
-                        } else {
-                            ArrayList<Object> kept = new ArrayList<Object>(list);
-                            Object removed = kept.remove(mineIdx);
-                            // 选中位修补：被隐藏项是选中项 → 克隆首项置选中（只用副本，不动共享对象）
-                            if (kept.size() > 0 && isItemSelectorTrue(removed)) {
-                                Object clone = cloneItem(kept.get(0), true);
-                                if (clone != null) {
-                                    kept.set(0, clone);
-                                }
-                            }
-                            renderedTabCount = kept.size();
-                            renderedMineIndex = -1;
-                            if (renderFilterLogged.compareAndSet(false, true)) {
-                                api.info("khome: render hides mine tab (bar " + list.size()
-                                        + "->" + kept.size() + ", data keeps " + mineSlotIndex + ")");
-                            }
-                            java.util.List<Object> args = chain.getArgs();
-                            Object[] newArgs = args.toArray();
-                            newArgs[1] = kept;
-                            return chain.proceed(newArgs);
-                        }
-                    }
-                } catch (Throwable t) {
-                    api.error("khome: render filter failed", t);
+        for (int i = 0; i < targets.size(); i++) {
+            final Method target = targets.get(i);
+            api.deoptimize(target);
+            api.addHook("khome: bottom tab render#" + i, target, new XposedInterface.Hooker() {
+                @Override public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    return filterRenderedTabs(chain);
                 }
-                return chain.proceed();
+            });
+        }
+        api.info("khome: render filter hook ok -> " + targets.size() + " fn(s):" + sigs);
+    }
+
+    /** 容器函数的形状判据：参数里既有 List 又有 Composer。 */
+    private boolean hasListAndComposer(Class<?>[] ps) {
+        boolean list = false;
+        boolean composer = false;
+        for (Class<?> p : ps) {
+            if (List.class.isAssignableFrom(p)) {
+                list = true;
+            } else if (p.getName().contains("Composer")) {
+                composer = true;
             }
-        });
-        api.info("khome: render filter hook ok -> " + owner.getName() + "." + target.getName());
+        }
+        return list && composer;
+    }
+
+    /** 这份 List 是不是底栏 tab 列表：元素类与发现阶段锁定的那一类一致。 */
+    private boolean isTabList(Object o) {
+        Class<?> item = khomeTabItemCls;
+        if (!(o instanceof List) || ((List<?>) o).isEmpty() || item == null) {
+            return false;
+        }
+        return item.isInstance(((List<?>) o).get(0));
+    }
+
+    /**
+     * 渲染钩子本体：在参数里找「元素类对得上」的那份 List，按开关换成去掉「我的」的副本。
+     * 一份都没找到就原样放行，所以就算挂到了别的 Compose 函数上也不会误伤。
+     */
+    private Object filterRenderedTabs(XposedInterface.Chain chain) throws Throwable {
+        try {
+            java.util.List<Object> args = chain.getArgs();
+            for (int i = 0; i < args.size(); i++) {
+                Object o = args.get(i);
+                if (!isTabList(o)) {
+                    continue;
+                }
+                List<?> list = (List<?>) o;
+                int mineIdx = renderedIndexOfMine(list);
+                if (!api.isHomeTabbarRemoveMine() || mineIdx < 0) {
+                    // 不隐藏（或这帧里压根没有「我的」）：画的就是这份列表。
+                    renderedTabCount = list.size();
+                    renderedMineIndex = mineIdx;
+                    return chain.proceed();
+                }
+                ArrayList<Object> kept = new ArrayList<Object>(list);
+                Object removed = kept.remove(mineIdx);
+                // 选中位修补：被隐藏项是选中项 → 克隆首项置选中（只用副本，不动共享对象）
+                if (kept.size() > 0 && isItemSelectorTrue(removed)) {
+                    Object clone = cloneItem(kept.get(0), true);
+                    if (clone != null) {
+                        kept.set(0, clone);
+                    }
+                }
+                renderedTabCount = kept.size();
+                renderedMineIndex = -1;
+                if (renderFilterLogged.compareAndSet(false, true)) {
+                    api.info("khome: render hides mine tab (bar " + list.size()
+                            + "->" + kept.size() + ", data keeps " + mineSlotIndex + ")");
+                }
+                Object[] newArgs = args.toArray();
+                newArgs[i] = kept;
+                return chain.proceed(newArgs);
+            }
+            noteRenderNoMatch(args);
+        } catch (Throwable t) {
+            api.error("khome: render filter failed", t);
+        }
+        return chain.proceed();
+    }
+
+    /**
+     * 挂上了却一份 tab 列表都没认出来＝锚点又漂了。只报一次，把每个参数的实类打出来，
+     * 下一轮照着这行重新定位容器函数，不用再靠猜（6.10.0 那次就是只有一句 "not found"，
+     * 到底挂没挂上、参数长什么样全看不到）。
+     */
+    private void noteRenderNoMatch(java.util.List<Object> args) {
+        if (!renderNoMatchLogged.compareAndSet(false, true)) {
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (Object o : args) {
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            if (o == null) {
+                sb.append("null");
+            } else {
+                sb.append(o.getClass().getName());
+                if (o instanceof List) {
+                    List<?> l = (List<?>) o;
+                    sb.append('<').append(l.size()).append('>');
+                    if (!l.isEmpty()) {
+                        Object e = l.get(0);
+                        sb.append('{').append(e == null ? "?" : e.getClass().getName()).append('}');
+                    }
+                }
+            }
+        }
+        api.warn("khome: render hook fired but no bottom-tab list matched (itemCls="
+                + (khomeTabItemCls == null ? "?" : khomeTabItemCls.getName()) + ") args: " + sb);
     }
 
     /** 这一帧底栏列表里「我的」的下标（按 tab 路由名认），没有则 -1。 */
