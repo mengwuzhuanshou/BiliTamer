@@ -1,5 +1,12 @@
 # BiliTamer Release notes
 
+## v1.9.13
+
+* **进主页底栏不再干等两三秒 / Bottom bar settles with the first screen instead of 2-3 s in**: 底栏删 tab 与 khome 模型发现各排了一个「先盲等」的一次性定时器（3000ms / 首探 2500ms）——钩子本身在 `onPackageReady` 就装好了，晚的是我们自己排的表。现在改成事件驱动：VM 构造返回即同步探一次，未就绪才按 500ms×60 补试（30 秒窗口覆盖住旧实现的 32.5 秒，慢网首屏不回退）；删 tab 在顶栏一出现就试，并用 `getView()`/`isResumed()` 把 fragment 未就绪时的 `pm()` 重建挡在前面。真机基线（荣耀 6.10.0 + 模块 1.9.12，采集器 10 次冷启动）实测 `filter armed` 全落在 +2512~2539ms、底栏真正变化落在 +3092~5795ms，与两个定时器分毫不差。**修后时延未复验**：荣耀那台由隔壁项目在用，不 force-stop 宿主；待它下次自然启动后从采集器日志补测。
+  / The tab-removal and khome legs used to sit on blind one-shot timers (3000 ms / first probe at 2500 ms) although the hooks are installed in `onPackageReady`. Both are now event-driven: probe synchronously when the view model constructor returns, then retry every 500 ms up to a 30 s window that still covers the old 32.5 s; the tab edit is attempted as soon as the top bar appears, gated on `getView()`/`isResumed()`. Baseline on device (Honor, host 6.10.0, module 1.9.12, 10 cold starts from the resident collector): arming lands at +2512~2539 ms and the bar actually changes at +3092~5795 ms, matching both timers exactly. **The post-fix latency is not yet re-measured** — that device is in use by another project and must not be force-stopped; it will be measured from the collector log at its next natural start.
+* **致谢 / Credit**: 感谢 @tale12 提出 [PR #16](https://github.com/mengwuzhuanshou/BiliTamer/pull/16)，指出「晚的不是钩子，是我们自己排的定时器」，其事件化首探、fragment 就绪门、模型字段「不存在 vs 还没填」三处改动全部采纳。因 PR 基线是 v1.9.10 而 `HomeUxHooks` 已在 v1.9.11/12 为 6.9.0 重锚，未合 patch，改按本仓既有写法（`api.postDelayed` + 计数封顶 + 放弃即告警，与 ip/home/dm 三族同一把尺）重新实现。
+  / Thanks to @tale12 for [PR #16](https://github.com/mengwuzhuanshou/BiliTamer/pull/16), which identified that the delay came from our own timers rather than from late hooks; its synchronous first probe, fragment-readiness gate and "field absent vs not yet filled" distinction are all kept. The patch was not merged (its base is v1.9.10 while `HomeUxHooks` was re-anchored for 6.9.0 in v1.9.11/12); it was reimplemented in this repo's existing idiom.
+
 ## v1.9.12
 
 * **视频内弹幕误伤修复 / In-video danmaku no longer trimmed**: 6.9.0 写点的服务族自判只过了「家族」这道门，没走拦截器入口的同一把尺 `isArmedCall`——viewunite 族的 `ViewProgress`/`AIRelateAsync` 因此绕过「仅 View 武装」的方法门被改写身份，服务端按国内端把弹幕池裁空。现在写点自判与入口判定共用 `isArmedCall`；真机 A/B：旧包评论视频弹幕全灭，本版恢复，原有净化开关不回退。

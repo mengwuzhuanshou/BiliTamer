@@ -12,8 +12,6 @@ import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
-import android.os.Handler;
-import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -29,6 +27,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import io.github.libxposed.api.XposedInterface;
@@ -72,7 +71,26 @@ public final class HomeUxHooks {
     /** 顶栏消息角标视图 + 轮询。 */
     private TextView msgBadgeView;
     private Runnable badgePoller;
-    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+
+    /**
+     * 「宿主还没就绪」时的补试节奏，与 ip/home/dm 三族同一把尺：{@code api.postDelayed}
+     * + 计数封顶 + 放弃即告警，不再各养一个私有 Handler 定时器。
+     *
+     * 窗口是按「旧实现覆盖了多久」倒推的，不是拍脑袋：底栏删 tab 旧版一次性等 3 秒，
+     * khome 发现旧版 2.5 秒起每 2 秒一轮共 15 轮（≈32 秒），角标旧版首读 1.5 秒、
+     * 之后 4 秒一轮。把窗口缩短等于给慢网首屏发回归（tab 列表跟着首屏配置回包才到，
+     * 网络差时根本探不到），所以 60 轮 × 500ms = 30 秒，覆盖住旧版。
+     */
+    private static final long READY_RETRY_MS = 500L;
+    private static final int READY_RETRY_MAX = 60;
+    private final AtomicInteger tabRemovalAttempts = new AtomicInteger(0);
+    private final AtomicBoolean tabRemovalPassActive = new AtomicBoolean(false);
+    private final AtomicInteger khomeProbeAttempts = new AtomicInteger(0);
+    private final AtomicInteger badgeCatchUp = new AtomicInteger(0);
+    /** 每腿的「还没就绪」只打首条，补试期间不刷屏（verbose 开着时照打）。 */
+    private final AtomicBoolean tabRemovalNotReadyLogged = new AtomicBoolean(false);
+    private final AtomicBoolean khomeNotReadyLogged = new AtomicBoolean(false);
+    private final AtomicBoolean khomeDiscoveryErrored = new AtomicBoolean(false);
 
     /** 底栏过滤后的 tab 状态（合成点击定位「我的」槽位用；默认=4 tab 第 4 格）。 */
     private volatile int mineSlotIndex = 3;
@@ -145,7 +163,6 @@ public final class HomeUxHooks {
     /** tab 选中总线这一发在当前版本解析不出来（6.6.0+）：点击时不再重扫候选。 */
     private volatile boolean tabDispatchMiss = false;
     private final AtomicBoolean tabDispatchWarned = new AtomicBoolean(false);
-    private int khomeProbeAttempts = 0;
 
     /**
      * tv.danmaku.bili.ui.main2.* 在插件化 ClassLoader 里加载（主加载器里的同名类
@@ -409,17 +426,71 @@ public final class HomeUxHooks {
             overlay.addView(msgBtn, lp);
         }
         api.info("homeux: topbar decorated avatar=" + avatarEntry + " msgIcon=" + msgIcon);
-        bar.postDelayed(new Runnable() {
+        if (api.isHomeTabbarRemoveMessage() || api.isHomeTabbarRemoveMine()) {
+            startTabRemoval(barGroup);
+        }
+    }
+
+    /**
+     * 底栏删 tab 的落地。
+     *
+     * 旧实现是 {@code bar.postDelayed(..., 3000L)}：顶栏一出现先原样摆 3 秒，到点才去找
+     * MainFragment 改模型、调 pm() 重建底栏——用户看到的就是「进主页两三秒后，消息/我的
+     * 两个 tab 才消失」。那 3 秒从来不是功能前提，只是「等宿主把 fragment 树搭好」的
+     * 一次性赌博：钩子本身在 onPackageReady 就装好了（早于 Application 创建），晚的
+     * 是我们自己排的定时器。
+     *
+     * 现在改成事件化：立刻试一次，只有「fragment 树确实还没就绪」才按 {@link #READY_RETRY_MS}
+     * 补试。总窗口 30 秒，旧实现的覆盖范围一点没少。
+     *
+     * 一趟只跑一个循环：顶栏构造器钩子挂在全部构造器上，页面回收/配置变更会再造一个
+     * 顶栏实例，不拦住就会并排起第二趟、和第一趟共用同一个计数器把对方提前顶到放弃。
+     */
+    private void startTabRemoval(final ViewGroup bar) {
+        if (!tabRemovalPassActive.compareAndSet(false, true)) {
+            return;
+        }
+        tabRemovalAttempts.set(0);
+        tabRemovalNotReadyLogged.set(false);
+        attemptTabRemoval(bar);
+    }
+
+    private void attemptTabRemoval(final ViewGroup bar) {
+        int attempt = tabRemovalAttempts.incrementAndGet();
+        if (attempt > READY_RETRY_MAX) {
+            tabRemovalPassActive.set(false);
+            api.warn("homeux: tab removal gave up after " + READY_RETRY_MAX
+                    + " attempts (main fragment never became ready)");
+            return;
+        }
+        boolean done;
+        Throwable failed = null;
+        try {
+            done = applyTabRemoval(bar);
+        } catch (Throwable t) {
+            done = false;
+            failed = t;
+        }
+        if (done) {
+            tabRemovalPassActive.set(false);
+            return;
+        }
+        logRetry(tabRemovalNotReadyLogged, "homeux: bottom bar not ready yet (attempt "
+                + attempt + "/" + READY_RETRY_MAX + ")"
+                + (failed == null ? "" : ": " + failed));
+        api.postDelayed(new Runnable() {
             @Override public void run() {
-                if (api.isHomeTabbarRemoveMessage() || api.isHomeTabbarRemoveMine()) {
-                    try {
-                        applyTabRemoval(barGroup);
-                    } catch (Throwable t) {
-                        api.error("homeux: applyTabRemoval failed", t);
-                    }
-                }
+                attemptTabRemoval(bar);
             }
-        }, 3000L);
+        }, READY_RETRY_MS);
+    }
+
+    /** 「还没就绪」的补试日志：verbose 常开，否则每腿只打首条（与 ip 族 logRewrite 同一把尺）。 */
+    private void logRetry(AtomicBoolean once, String msg) {
+        if (!api.isVerboseLoggingEnabled() && !once.compareAndSet(false, true)) {
+            return;
+        }
+        api.debug(msg);
     }
 
     private void openRoute(View v, String uri) {
@@ -863,11 +934,14 @@ public final class HomeUxHooks {
      *  3) 直接过滤当前模型列表 BaseMainFrameFragment.a0；
      *  4) 强制置脏 MainResourceManager.c.c=true 并反射调 pm() → 整链立即重建
      *     （提供者 a() 已被 hook → 过滤生效；setTabs/pager/选中全链一致）。
+     *
+     * @return true=这一趟已经做完（改完/无可删/该版本本就不走这条老路），调用方不必再试；
+     *         false=fragment 树或模型还没就绪，调用方按 {@link #READY_RETRY_MS} 补试。
      */
-    private void applyTabRemoval(final ViewGroup bar) throws Exception {
+    private boolean applyTabRemoval(final ViewGroup bar) throws Exception {
         Activity act = resolveActivity(bar);
         if (act == null) {
-            return;
+            return false;
         }
         ArrayList<Object> frags = new ArrayList<Object>();
         collectFragments(act, frags);
@@ -884,14 +958,20 @@ public final class HomeUxHooks {
             }
         }
         if (mainFrag == null) {
-            api.warn("homeux: main frame fragment not found in " + frags.size() + ": " + fragNames);
-            return;
+            logRetry(tabRemovalNotReadyLogged, "homeux: main frame fragment not ready yet ("
+                    + frags.size() + " fragment(s): " + fragNames + ") -> retry");
+            return false;
         }
         final ClassLoader uiCl = mainFrag.getClass().getClassLoader();
         api.info("homeux: live MainFragment loader=" + loaderTag(uiCl));
         if (main2FunnelsDone.compareAndSet(false, true)) {
             mainUiLoader = uiCl;
             onMainUiLoader(uiCl);
+        }
+        // fragment 已进树、但视图还没建 / 还没走到 onResume 时，pm() 没有可重建的底栏
+        // （早调用还会撞上宿主自己的底栏初始化）。这一轮先不动模型，等就绪再进来。
+        if (!isFragmentReady(mainFrag)) {
+            return false;
         }
         // 3) 直接过滤当前模型列表（字段 a0 在父类 BaseMainFrameFragment 上）
         boolean rmMsg = api.isHomeTabbarRemoveMessage();
@@ -900,6 +980,7 @@ public final class HomeUxHooks {
         // （jadx 显示 f356121a0，真实名随构建漂移，形状稳定）
         List<?> model = null;
         Field modelField = null;
+        boolean sawListField = false;
         for (Class<?> k = mainFrag.getClass(); k != null && k != Object.class; k = k.getSuperclass()) {
             for (Field ff : k.getDeclaredFields()) {
                 if (java.lang.reflect.Modifier.isStatic(ff.getModifiers())) {
@@ -908,7 +989,11 @@ public final class HomeUxHooks {
                 try {
                     ff.setAccessible(true);
                     Object v = ff.get(mainFrag);
-                    if (!(v instanceof List) || ((List<?>) v).isEmpty() || ((List<?>) v).size() > 8) {
+                    if (!(v instanceof List) || ((List<?>) v).size() > 8) {
+                        continue;
+                    }
+                    sawListField = true;
+                    if (((List<?>) v).isEmpty()) {
                         continue;
                     }
                     Object first = ((List<?>) v).get(0);
@@ -929,7 +1014,9 @@ public final class HomeUxHooks {
             // 这条 main2 模型列表只服务 6.3.0/6.4.0，miss 属预期，不打 ERROR。
             api.debug("homeux: tab model list field not found on "
                     + mainFrag.getClass().getName() + " (legacy main2 path; khome covers 6.5.0+)");
-            return;
+            // 字段在、只是还没填（列表为空/首元素还解析不出路由）→ 稍后再试；
+            // 字段根本不存在 → 这个版本不走这条老路，再等也不会出现。
+            return !sawListField;
         }
         api.info("homeux: tab model list field=" + modelField.getName() + " size=" + model.size());
         int removedMsg = 0;
@@ -974,7 +1061,7 @@ public final class HomeUxHooks {
             }
         }
         if (removedMsg + removedMine == 0) {
-            return; // 无可删项，不必重建
+            return true; // 无可删项（可能漏斗已先过滤），不必重建
         }
         // 4) 强制置脏 + 调 pm() 重建底栏与 pager
         Class<?> mgrCls = api.load(uiCl, "tv.danmaku.bili.ui.main2.resource.MainResourceManager");
@@ -1004,11 +1091,33 @@ public final class HomeUxHooks {
         }
         if (pm == null) {
             api.error("homeux: BaseMainFrameFragment.pm() not found", null);
-            return;
+            return true;
         }
         pm.setAccessible(true);
         pm.invoke(mainFrag);
         api.info("homeux: pm() invoked - bottom bar rebuilt");
+        return true;
+    }
+
+    /**
+     * MainFragment 是否已经可以安全地调 pm()：视图已建 + 已走到 onResume。
+     * onResume 在首帧绘制之前，所以重建仍赶在用户看到底栏之前完成。
+     * 反射拿不到就按旧行为放行（宁可早调用，不要因为探针失效把功能整条堵死）。
+     */
+    private static boolean isFragmentReady(Object fragment) {
+        try {
+            if (fragment.getClass().getMethod("getView").invoke(fragment) == null) {
+                return false;
+            }
+        } catch (Throwable ignored) {
+            // 拿不到视图就继续看下面的 resume 状态
+        }
+        try {
+            Object resumed = fragment.getClass().getMethod("isResumed").invoke(fragment);
+            return !(resumed instanceof Boolean) || (Boolean) resumed;
+        } catch (Throwable t) {
+            return true;
+        }
     }
 
     /** 递归收集 Activity 里所有 Fragment（含子 FragmentManager）。 */
@@ -1329,7 +1438,7 @@ public final class HomeUxHooks {
                         if (khomeVmRef.compareAndSet(null, result)) {
                             api.info("khome: HomeFrameViewModel captured " + result.getClass().getName());
                             logTabDispatchAnchor(result);
-                            scheduleKhomeDiscovery();
+                            retryKhomeDiscovery();
                         }
                     } catch (Throwable t) {
                         api.error("khome: vm capture failed", t);
@@ -1341,23 +1450,43 @@ public final class HomeUxHooks {
         api.info("khome: probe hooks ok, ctors=" + vmCls.getDeclaredConstructors().length);
     }
 
-    private void scheduleKhomeDiscovery() {
-        uiHandler.postDelayed(new Runnable() {
-            @Override public void run() {
-                try {
-                    if (!discoverKhomeTabModel()) {
-                        khomeProbeAttempts++;
-                        if (khomeProbeAttempts <= 15) {
-                            uiHandler.postDelayed(this, 2000L);
-                        } else {
-                            api.warn("khome: tab model discovery gave up after " + khomeProbeAttempts + " attempts");
-                        }
-                    }
-                } catch (Throwable t) {
-                    api.error("khome: discovery failed", t);
-                }
+    /**
+     * khome 底栏模型发现的落地。
+     *
+     * 旧实现首探排在 2500ms、之后每 2000ms 一轮共 15 轮：底栏的过滤要靠「探明模型 →
+     * 武装状态构造器钩子」才生效，而武装之前宿主已经用原始 tab 列表（含「消息」「我的」）
+     * 画过一帧甚至几帧——这就是「进主页两三秒后界面才变」在 6.5.0+ 上的来源（PITFALLS #29）。
+     *
+     * 现在先同步探一次：VM 构造返回时 tab 列表多半已经就绪，同步武装能赶在底栏首次组合
+     * 之前；没探到再按 {@link #READY_RETRY_MS} 补试，30 秒窗口覆盖慢网的首屏配置回包。
+     */
+    private void retryKhomeDiscovery() {
+        int attempt = khomeProbeAttempts.incrementAndGet();
+        if (attempt > READY_RETRY_MAX) {
+            api.warn("khome: tab model discovery gave up after " + READY_RETRY_MAX + " attempts");
+            return;
+        }
+        boolean armed;
+        try {
+            armed = discoverKhomeTabModel();
+        } catch (Throwable t) {
+            // 补试最多 60 轮，异常每轮打一条堆栈等于刷屏（PITFALLS #50）：只报首条，
+            // 真探不明时另有「gave up」的 warn 兜底。
+            if (khomeDiscoveryErrored.compareAndSet(false, true)) {
+                api.error("khome: discovery failed", t);
             }
-        }, 2500L);
+            armed = false;
+        }
+        if (armed) {
+            return;
+        }
+        logRetry(khomeNotReadyLogged, "khome: tab model not discoverable yet (attempt "
+                + attempt + "/" + READY_RETRY_MAX + ")");
+        api.postDelayed(new Runnable() {
+            @Override public void run() {
+                retryKhomeDiscovery();
+            }
+        }, READY_RETRY_MS);
     }
 
     /** true=发现并武装过滤；false=数据未就绪（继续轮询）。 */
@@ -1449,7 +1578,9 @@ public final class HomeUxHooks {
             }
         }
         if (bestChildCls == null || bestScore < 20) {
-            api.warn("khome: no bottom-tab-like list yet (need bools>=2), candidates:"
+            // 500ms 一轮的补试下这条不能每轮都打：候选清单是校准用的，只留首条
+            // （verbose 开着时照打），放弃时另有 warn 兜底。
+            logRetry(khomeNotReadyLogged, "khome: no bottom-tab-like list yet (need bools>=2), candidates:"
                     + (cands.length() == 0 ? " none" : cands.toString()));
             return false;
         }
@@ -1800,33 +1931,44 @@ public final class HomeUxHooks {
 
     // ===== 顶栏消息角标（未读数红点）=====
 
+    /** 角标稳态轮询间隔：未读数要长期跟着走，这一条不是启动延迟。 */
+    private static final long BADGE_STEADY_MS = 4000L;
+
     private void startBadgePoller() {
         if (badgePoller != null) {
             return;
         }
         badgePoller = new Runnable() {
             @Override public void run() {
+                boolean ready = false;
                 try {
-                    updateBadge();
+                    ready = updateBadge();
                 } catch (Throwable t) {
                     if (badgeProbe.compareAndSet(false, true)) {
                         api.error("homeux: badge update failed", t);
                     }
                 }
-                uiHandler.postDelayed(this, 4000L);
+                // 数据源还没起来时别守 4 秒一轮：按补试节奏追几次，把「进主页就有红点」
+                // 补上；追满上限后回到 4 秒稳态（与旧实现同频）。
+                if (!ready && badgeCatchUp.incrementAndGet() <= READY_RETRY_MAX) {
+                    api.postDelayed(this, READY_RETRY_MS);
+                } else {
+                    api.postDelayed(this, BADGE_STEADY_MS);
+                }
             }
         };
-        uiHandler.postDelayed(badgePoller, 1500L);
+        badgePoller.run(); // 首读立刻做，不再等 1.5 秒
     }
 
-    private void updateBadge() {
+    /** @return true=这次读到了可信未读数（数据源已就绪），不必再追。 */
+    private boolean updateBadge() {
         TextView badge = msgBadgeView;
         if (badge == null) {
-            return;
+            return true; // 没有角标视图，无需再补
         }
         int n = readUnreadCount();
         if (n < 0) {
-            return; // 数据源不可用，保持原状
+            return false; // 数据源不可用，保持原状
         }
         if (n > 0) {
             badge.setText(n > 99 ? "99+" : String.valueOf(n));
@@ -1834,6 +1976,7 @@ public final class HomeUxHooks {
         } else {
             badge.setVisibility(View.GONE);
         }
+        return true;
     }
 
     /**
