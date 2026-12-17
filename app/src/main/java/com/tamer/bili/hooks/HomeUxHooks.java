@@ -699,7 +699,15 @@ public final class HomeUxHooks {
         try {
             Method bus = (Method) hit[0];
             java.lang.reflect.Constructor<?> ctor = (java.lang.reflect.Constructor<?>) hit[1];
-            bus.invoke(vm, ctor.newInstance(full, 0, 2));
+            Object action;
+            if (ctor.getParameterCount() == 5) {
+                // 6.10.0 qmv0(String,I,LinkedHashMap,Z,I)：mask 0xe → a=url、b=-1、c=null、d=false，
+                // 与宿主自己的头像 lambda（TopLeftComponent$initActionHandler$1$1）逐位一致。
+                action = ctor.newInstance(full, 0, null, false, 0xe);
+            } else {
+                action = ctor.newInstance(full, 0, 2);
+            }
+            bus.invoke(vm, action);
             api.info("homeux: avatar -> host route action " + vm.getClass().getSimpleName()
                     + "." + bus.getName() + "(" + ((Class<?>) hit[2]).getName() + " \"" + full + "\")");
             return true;
@@ -718,8 +726,15 @@ public final class HomeUxHooks {
      * {@code TopLeftComponent$initActionHandler$1$1#invokeSuspend}（头像那一发，
      * 'bilibili://user_center/mine?bottom_tab_id=我的Bottom' 字串仍在）都是
      * new KK1/g(String,I,I) + HomeFrameViewModel#C0(LKK1/b;)V）。
-     * 判定不靠包名猜：动作类必须有 (String,int,int) 构造器，且当前 VM 类上存在
+     * 判定不靠包名猜：动作类必须有 (String,int,int) 构造器（6.10.0 换成
+     * (String,int,LinkedHashMap,boolean,int) 的 {@code qmv0}，宿主头像 lambda 与 qmv0
+     * 的 toString 都自证是 PageRouterAction(routerUri, tabIndex, anchorExtraParams,
+     * fallbackBottomTabToTopAnchorName)），且当前 VM 类上存在
      * 「单参 void、参数是接口、且该接口正好能接住这个动作类」的方法——两条同时成立才算认出总线。
+     * 6.10.0 dex 实证：TopLeftComponent$initActionHandler$1$1 构造 new qmv0(
+     * "bilibili://user_center/mine?bottom_tab_id=我的Bottom",0,null,0,0xe) →
+     * HomeFrameViewModel.A0(y47)；dispatchAction$1 的 qmv0 分支按 bottom_tab_id/name 在
+     * a350.a(kz40) 里找到目标下标，重建 a350.a/b 的 isSelected 状态后发新 z250。
      */
     private Object[] routeDispatch(Class<?> vmCls) {
         Object[] cached = routeDispatch;
@@ -727,7 +742,7 @@ public final class HomeUxHooks {
             return cached;
         }
         ClassLoader loader = vmCls.getClassLoader();
-        String[] candidates = {"z451", "KK1.g", "xF1.g", "bE1.g", "jD1.g", "FC1.g", "FA1.g"};
+        String[] candidates = {"qmv0", "z451", "KK1.g", "xF1.g", "bE1.g", "jD1.g", "FC1.g", "FA1.g"};
         for (int ci = 0; ci < candidates.length; ci++) {
             Class<?> actionCls;
             try {
@@ -739,6 +754,13 @@ public final class HomeUxHooks {
             try {
                 ctor = actionCls.getConstructor(String.class, int.class, int.class);
             } catch (NoSuchMethodException ignored) {
+            }
+            if (ctor == null) {
+                try {
+                    ctor = actionCls.getConstructor(String.class, int.class,
+                            java.util.LinkedHashMap.class, boolean.class, int.class);
+                } catch (NoSuchMethodException ignored) {
+                }
             }
             if (ctor == null) {
                 continue;
@@ -900,6 +922,10 @@ public final class HomeUxHooks {
      */
     private Object[] findTabDispatch(Class<?> vmCls) {
         ClassLoader vmCl = vmCls.getClassLoader();
+        // 6.10.0 不挂候选：同形状的 cbi1(I)（实现 y47，顶栏标签点击 i950#invoke 构造，总线
+        // HomeFrameViewModel.A0(y47)）在 dispatchAction 里只把 a350.b(w950) 对应项的 c=isClicked
+        // 置真、保留 b=isSelected（w950.a mask 0xb），实机派发后页面不动——它是顶栏点击态不是
+        // 底栏选中。6.10.0 的切页走路由动作 qmv0（见 routeDispatch → dispatchMineRoute）。
         String[] candidates = {"frj", "KK1.c", "xF1.c", "jD1.c", "FC1.c"};
         for (int ci = 0; ci < candidates.length; ci++) {
             Class<?> actionCls;
