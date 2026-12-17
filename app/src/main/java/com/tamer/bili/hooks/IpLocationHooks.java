@@ -305,29 +305,8 @@ public final class IpLocationHooks {
         final Class<?> grpcC;
         final Method f;
         try {
-            Class<?> loaded = null;
-            for (String cn : new String[]{"mob0", "kntr.base.moss.ignet.impl.grpc.c"}) {
-                try {
-                    loaded = api.load(cl, cn);
-                    break;
-                } catch (Throwable next) {
-                    // 下一候选
-                }
-            }
-            if (loaded == null) throw new ClassNotFoundException("grpc ctx impl not loadable");
-            grpcC = loaded;
-            Method found = null;
-            for (Method mm : grpcC.getDeclaredMethods()) {
-                if (!mm.getName().equals("f")) continue;
-                Class<?>[] ps = mm.getParameterTypes();
-                if (ps.length == 2 && ps[0] == String.class && ps[1] == byte[].class) {
-                    found = mm;
-                    break;
-                }
-            }
-            if (found == null) {
-                throw new NoSuchMethodException("grpc.c.f(String,byte[]) not found");
-            }
+            Method found = resolveGrpcBinWriterMethod();
+            grpcC = found.getDeclaringClass();
             f = found;
         } catch (ClassNotFoundException e) {
             api.debug("ip: grpc.c not loaded yet, retry in " + RETRY_DELAY_MS + "ms");
@@ -402,6 +381,54 @@ public final class IpLocationHooks {
         } catch (Throwable t) {
             api.error("ip: grpc bin header write hook failed", t);
         }
+    }
+
+    /** 定位 moss 二进制头写入方法 f(String, byte[])：
+     *  优先通过未混淆基类 MossInterceptor$e.a() 的返回类型直取实现类（免疫 R8 改名与复用），
+     *  再走候选名列表并校验确实声明了 f(String, byte[])，避免被 R8 复用空壳类骗过。 */
+    private Method resolveGrpcBinWriterMethod() throws ClassNotFoundException, NoSuchMethodException {
+        Class<?> baseCtx = null;
+        try {
+            baseCtx = api.load(cl, "kntr.base.moss.MossInterceptor$e");
+        } catch (Throwable ignored) {
+        }
+        if (baseCtx != null) {
+            for (Method mm : baseCtx.getDeclaredMethods()) {
+                if (mm.getParameterTypes().length != 0) continue;
+                Class<?> ret = mm.getReturnType();
+                if (ret == null || ret == void.class || ret == Object.class || ret == baseCtx) continue;
+                if (!baseCtx.isAssignableFrom(ret)) continue;
+                Method found = findBinWriteMethod(ret);
+                if (found != null) return found;
+            }
+        }
+        boolean anyLoaded = (baseCtx != null);
+        for (String cn : new String[]{"ou30", "mob0", "kntr.base.moss.ignet.impl.grpc.c"}) {
+            try {
+                Class<?> c = api.load(cl, cn);
+                anyLoaded = true;
+                if (baseCtx != null && !baseCtx.isAssignableFrom(c)) continue;
+                Method found = findBinWriteMethod(c);
+                if (found != null) return found;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!anyLoaded) {
+            throw new ClassNotFoundException("grpc ctx impl not loadable");
+        }
+        throw new NoSuchMethodException("grpc.c.f(String,byte[]) not found");
+    }
+
+    private static Method findBinWriteMethod(Class<?> cls) {
+        if (cls == null) return null;
+        for (Method mm : cls.getDeclaredMethods()) {
+            if (!mm.getName().equals("f")) continue;
+            Class<?>[] ps = mm.getParameterTypes();
+            if (ps.length == 2 && ps[0] == String.class && ps[1] == byte[].class) {
+                return mm;
+            }
+        }
+        return null;
     }
 
     /** 解析 chain（MossInterceptor$b）上的 grpc 上下文：a() 返回 MossInterceptor$e，
@@ -740,25 +767,14 @@ public final class IpLocationHooks {
      *  pegasus.channelv2.api.ChannelV2ApiService 共用同一个 f，所以「认类名」必然越界——
      *  首页/详情页请求一起被改成 android，弹幕接口跟着被服务端裁空。改按 URL 定域。 */
     private void installSpaceRestParams() {
-        // 这个拦截器的类字母序随构建漂移：6.4.0=…common.api.e，6.7.1=…common.api.f
-        // （e 在 6.7.1 仍存在但已没有 addCommonParam(Map)——旧名被复用，认方法不认名）。
-        // 6.9.0 混淆改扁平名：空间页拦截器 = l8n0（BiliSpaceApiService 七个方法的
-        // @RequestInterceptor 注解值坐实），addCommonParam 体 = super(f1y).addCommonParam
-        // + common.api.a.a(Map)；父类 f1y 带 addCommonParamToUrl/ToBodyResult（URL 定域腿）。
-        String[] cand = {"l8n0",
-                "com.bilibili.app.comm.list.common.api.f",
-                "com.bilibili.app.comm.list.common.api.e"};
-        for (final String cn : cand) {
+        // 优先从 BiliSpaceApiService 方法上的 @RequestInterceptor 注解动态定位（6.9.0=l8n0,
+        // 6.10.0=pie0），再回退到跨版本候选名并按方法形状校验（跳过 R8 复用的同名无关类）。
+        java.util.List<Class<?>> targets = collectSpaceRestInterceptors();
+        for (final Class<?> c : targets) {
             try {
-                Class<?> c = api.load(cl, cn);
-                Method m = null;
-                for (Method mm : c.getDeclaredMethods()) {
-                    if (!mm.getName().equals("addCommonParam")) continue;
-                    Class<?>[] ps = mm.getParameterTypes();
-                    if (ps.length == 1 && java.util.Map.class.isAssignableFrom(ps[0])) { m = mm; break; }
-                }
+                Method m = findDeclaredAddCommonParam(c);
                 if (m == null) {
-                    api.debug("ip: space rest params " + cn + ".addCommonParam not found");
+                    api.debug("ip: space rest params " + c.getName() + ".addCommonParam not found");
                     continue;
                 }
                 installRestUrlScope(c);
@@ -788,11 +804,85 @@ public final class IpLocationHooks {
                         return result;
                     }
                 });
-                api.info("ip: space rest params hook ok -> " + cn + ".addCommonParam");
+                api.info("ip: space rest params hook ok -> " + c.getName() + ".addCommonParam");
             } catch (Throwable t) {
-                api.debug("ip: space rest params " + cn + " unavailable: " + t);
+                api.debug("ip: space rest params " + c.getName() + " unavailable: " + t);
             }
         }
+    }
+
+    private java.util.List<Class<?>> collectSpaceRestInterceptors() {
+        java.util.List<Class<?>> out = new java.util.ArrayList<Class<?>>();
+        java.util.Set<String> seen = new java.util.HashSet<String>();
+        try {
+            Class<?> svc = api.load(cl, "com.bilibili.app.authorspace.api.BiliSpaceApiService");
+            @SuppressWarnings("unchecked")
+            Class<? extends java.lang.annotation.Annotation> annoCls =
+                    (Class<? extends java.lang.annotation.Annotation>)
+                            api.load(cl, "com.bilibili.okretro.anno.RequestInterceptor");
+            Method valMethod = annoCls.getMethod("value");
+            for (Method mm : svc.getDeclaredMethods()) {
+                java.lang.annotation.Annotation anno = mm.getAnnotation(annoCls);
+                if (anno == null) continue;
+                Object val = valMethod.invoke(anno);
+                if (val instanceof Class<?>) {
+                    Class<?> ic = (Class<?>) val;
+                    if (findDeclaredAddCommonParam(ic) != null && hasOkretroUrlScope(ic)
+                            && seen.add(ic.getName())) {
+                        out.add(ic);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            api.debug("ip: BiliSpaceApiService @RequestInterceptor scan unavailable: " + t);
+        }
+        for (String cn : new String[]{
+                "pie0", "l8n0",
+                "com.bilibili.app.comm.list.common.api.f",
+                "com.bilibili.app.comm.list.common.api.e"}) {
+            if (seen.contains(cn)) continue;
+            try {
+                Class<?> c = api.load(cl, cn);
+                if (findDeclaredAddCommonParam(c) != null && hasOkretroUrlScope(c)
+                        && seen.add(c.getName())) {
+                    out.add(c);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return out;
+    }
+
+    private static Method findDeclaredAddCommonParam(Class<?> cls) {
+        if (cls == null) return null;
+        try {
+            for (Method mm : cls.getDeclaredMethods()) {
+                if (!mm.getName().equals("addCommonParam")) continue;
+                Class<?>[] ps = mm.getParameterTypes();
+                if (ps.length == 1 && java.util.Map.class.isAssignableFrom(ps[0])) {
+                    return mm;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static boolean hasOkretroUrlScope(Class<?> sub) {
+        for (Class<?> k = sub; k != null && k != Object.class; k = k.getSuperclass()) {
+            try {
+                for (Method mm : k.getDeclaredMethods()) {
+                    String n = mm.getName();
+                    if (!n.equals("addCommonParamToUrl") && !n.equals("addCommonParamToBodyResult")) continue;
+                    Class<?>[] ps = mm.getParameterTypes();
+                    if (ps.length > 0 && ps[0].getName().startsWith("okhttp3")) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
     }
 
     /** URL 定域源头：在参数注入器基类的两个入口记下本请求 URL。
@@ -980,26 +1070,28 @@ public final class IpLocationHooks {
         installSpaceRestParams();
         Method m = null;
         String restClsUsed = null;
-        for (String cn : new String[]{"l8n0", "Aq0.a", "Cq0.a"}) {
+        java.util.List<Class<?>> restCands = collectSpaceRestInterceptors();
+        for (String cn : new String[]{"Aq0.a", "Cq0.a"}) {
             try {
-                Class<?> c = api.load(cl, cn);
-                for (Class<?> k = c; k != null && k != Object.class; k = k.getSuperclass()) {
-                    for (Method mm : k.getDeclaredMethods()) {
-                        if (mm.getName().equals("intercept") && mm.getParameterTypes().length == 1) {
-                            m = mm;
-                            restClsUsed = k.getName();
-                            break;
-                        }
-                    }
-                    if (m != null) break;
-                }
-                if (m != null) break;
-            } catch (Throwable next) {
-                // 下一候选
+                restCands.add(api.load(cl, cn));
+            } catch (Throwable ignored) {
             }
         }
+        for (Class<?> c : restCands) {
+            for (Class<?> k = c; k != null && k != Object.class; k = k.getSuperclass()) {
+                for (Method mm : k.getDeclaredMethods()) {
+                    if (mm.getName().equals("intercept") && mm.getParameterTypes().length == 1) {
+                        m = mm;
+                        restClsUsed = k.getName();
+                        break;
+                    }
+                }
+                if (m != null) break;
+            }
+            if (m != null) break;
+        }
         if (m == null) {
-            api.warn("ip: rest interceptor (l8n0/Aq0.a/Cq0.a) not present; skip");
+            api.warn("ip: rest interceptor (space/Aq0.a/Cq0.a) not present; skip");
             return;
         }
         final String restCls = restClsUsed;
@@ -1112,6 +1204,9 @@ public final class IpLocationHooks {
                 api.info("ip: rest params hook ok -> XA0.a.addCommonParam");
             }
         } catch (ClassNotFoundException e) {
+            if (installRestParamsOnBase(false)) {
+                return;
+            }
             api.debug("ip: XA0.a not loaded yet, retry");
             retry(new Runnable() {
                 @Override public void run() {
@@ -1123,28 +1218,54 @@ public final class IpLocationHooks {
         }
     }
 
-    /** 6.9.0 兜底：okretro 基类 f1y.addCommonParam(Map)。toUrl 的 scope 记录已由
-     *  installRestUrlScope / installRest 覆盖，这里只挂 map 改写，不重复挂 toUrl。 */
     private void installRestParamsOnBase() {
-        try {
-            Class<?> base = api.load(cl, "f1y");
-            Method acp = null;
-            for (Method mm : base.getDeclaredMethods()) {
-                if (mm.getName().equals("addCommonParam") && mm.getParameterTypes().length == 1
-                        && mm.getParameterTypes()[0] == java.util.Map.class) {
-                    acp = mm;
+        installRestParamsOnBase(true);
+    }
+
+    /** 6.9.0+ 兜底：okretro 基类（6.9.0=f1y, 6.10.0=i4s）的 addCommonParam(Map)。
+     *  从已定位的空间拦截器沿父类链上溯，再回退候选名并校验方法形状。 */
+    private boolean installRestParamsOnBase(boolean warnIfMissing) {
+        Class<?> base = null;
+        Method acp = null;
+        for (Class<?> sub : collectSpaceRestInterceptors()) {
+            for (Class<?> k = sub.getSuperclass(); k != null && k != Object.class; k = k.getSuperclass()) {
+                Method cand = findDeclaredAddCommonParam(k);
+                if (cand != null && hasOkretroUrlScope(k)) {
+                    base = k;
+                    acp = cand;
                     break;
                 }
             }
-            if (acp == null) {
-                api.warn("ip: rest params base (f1y) has no addCommonParam(Map); give up");
-                return;
+            if (acp != null) break;
+        }
+        if (acp == null) {
+            for (String cn : new String[]{"i4s", "f1y"}) {
+                try {
+                    Class<?> k = api.load(cl, cn);
+                    Method cand = findDeclaredAddCommonParam(k);
+                    if (cand != null && hasOkretroUrlScope(k)) {
+                        base = k;
+                        acp = cand;
+                        break;
+                    }
+                } catch (Throwable ignored) {
+                }
             }
+        }
+        if (acp == null || base == null) {
+            if (warnIfMissing) {
+                api.warn("ip: rest params base (i4s/f1y) not present; give up");
+            }
+            return false;
+        }
+        try {
             api.deoptimize(acp);
             api.addHook("ip: rest params", acp, restParamsHooker());
             api.info("ip: rest params hook ok -> " + base.getName() + ".addCommonParam");
+            return true;
         } catch (Throwable t) {
-            api.warn("ip: rest params base (f1y) not present; give up");
+            api.warn("ip: rest params base (" + base.getName() + ") hook failed: " + t);
+            return false;
         }
     }
 
